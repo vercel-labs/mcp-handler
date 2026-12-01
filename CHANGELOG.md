@@ -1,5 +1,15 @@
 # mcp-handler
 
+## 2.5.0
+
+### Minor Changes
+
+- 9c4a8a5: Name more MCP clients on `vercel.rpc.client.name`. OpenCode, Perplexity, Devin and omp join the client vocabulary. `http-library` is replaced by the SDK or runtime that made the request (`ai-sdk`, `node`, `python`, `go`, `bun`, `deno`, `zig`, `curl`, `java`).
+
+### Patch Changes
+
+- 5518e8a: Record a request whose connection closes before the answer as `cancelled`, not an `execution_failure`, including when the client cancels the response stream without aborting the request. A store that returns no subscription operation now fails the `prepare` span instead of recording it as prepared.
+
 ## 2.4.0
 
 ### Minor Changes
