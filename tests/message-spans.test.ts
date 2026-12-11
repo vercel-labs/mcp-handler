@@ -204,6 +204,46 @@ describe("message sizes", () => {
     expect(attributes).not.toHaveProperty("vercel.rpc.response.size");
   });
 
+  it("measures nothing for a span that is not recorded", async () => {
+    let serialized = 0;
+    const transport: FakeTransport = { send: async () => {} };
+    const server = {
+      connect: async (connected: FakeTransport) => {
+        connected.onmessage = () => {};
+      },
+    } as unknown as McpServer;
+    const unsampled = {
+      isRecording: () => false,
+      setAttribute: () => {
+        throw new Error("an unrecorded span takes no size");
+      },
+      setStatus: () => {},
+      end: () => {},
+    };
+    traceMcpMessages(server, {
+      tracing: {
+        tracer: { startSpan: () => unsampled },
+        activeContext: () => undefined,
+      },
+      callerAttributes: {},
+    });
+    await server.connect(transport as never);
+
+    transport.onmessage!({ jsonrpc: "2.0", id: 1, method: "tools/list" });
+    await transport.send({
+      jsonrpc: "2.0",
+      id: 1,
+      result: {
+        toJSON() {
+          serialized += 1;
+          return {};
+        },
+      },
+    });
+
+    expect(serialized).toBe(0);
+  });
+
   it("still records the span of a message that cannot be measured", async () => {
     const transport = await tracedTransport();
     const circular: Record<string, unknown> = {};

@@ -165,10 +165,13 @@ describe("MCP message spans", () => {
       "jsonrpc.request.id": "7",
       ...caller,
       "vercel.rpc.outcome": "success",
-      "vercel.rpc.request.size": expect.any(Number),
+      "vercel.rpc.request.size": Buffer.byteLength(
+        JSON.stringify(message(method, params)),
+      ),
       "vercel.rpc.response.size": expect.any(Number),
       ...attributes,
     });
+    expect(span.attributes["vercel.rpc.response.size"]).toBeGreaterThan(0);
     // Requests the server could not serve are the caller's mistake, not a
     // server error, as the MCP semantic conventions describe.
     const isServerError = attributes["vercel.rpc.outcome"] === "execution_failure";

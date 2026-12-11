@@ -46,8 +46,8 @@ type InboundMessage = {
   clientTrace?: SpanContext;
   /** Why the tool failed, as the tool reported with `experimental_setToolOutcome`. */
   reportedFailure?: ToolFailure;
-  /** Bytes of the message as JSON, when it could be measured. */
-  size?: number;
+  /** The message itself, kept only to measure it if its span is recorded. */
+  received: JSONRPCMessage;
   startTime: number;
   parentContext: unknown;
 };
@@ -195,16 +195,21 @@ function targetOf(
 }
 
 const utf8 = new TextEncoder();
+// `Buffer` counts without allocating; edge runtimes have only `TextEncoder`.
+const byteLength =
+  typeof Buffer === "undefined"
+    ? (text: string) => utf8.encode(text).length
+    : (text: string) => Buffer.byteLength(text);
 
 /**
- * Bytes of a JSON-RPC message as UTF-8 JSON, the form it has on the wire
- * apart from framing. OpenTelemetry names no attribute for the size of an RPC
- * or MCP message, and Vercel removes tool arguments and results from spans
- * before storing them, so the size has to be measured here.
+ * Bytes of a JSON-RPC message serialized again as compact UTF-8 JSON: what it
+ * weighs, not the exact bytes on the wire. OpenTelemetry names no attribute
+ * for the size of an RPC or MCP message, and Vercel removes tool arguments and
+ * results from spans before storing them, so the size has to be measured here.
  */
 function jsonSize(message: unknown): number | undefined {
   try {
-    return utf8.encode(JSON.stringify(message)).length;
+    return byteLength(JSON.stringify(message));
   } catch {
     return undefined;
   }
@@ -287,15 +292,6 @@ function writeMessageSpan(
   if (typeof errorCode === "number") {
     attributes["rpc.response.status_code"] = String(errorCode);
   }
-  if (message.size !== undefined) {
-    attributes[VERCEL_RPC_ATTRIBUTES.requestSize] = message.size;
-  }
-  if (typeof answer === "object") {
-    const responseSize = jsonSize(answer);
-    if (responseSize !== undefined) {
-      attributes[VERCEL_RPC_ATTRIBUTES.responseSize] = responseSize;
-    }
-  }
 
   // Only the server's own failures are span errors. A request the server
   // could not serve, invalid arguments and a client going away are the
@@ -320,6 +316,18 @@ function writeMessageSpan(
   if (isServerError) {
     span.setStatus({ code: SPAN_STATUS_ERROR });
   }
+  // Serializing a large message costs time, so only for a span that is kept.
+  if (span.isRecording()) {
+    const requestSize = jsonSize(message.received);
+    if (requestSize !== undefined) {
+      span.setAttribute(VERCEL_RPC_ATTRIBUTES.requestSize, requestSize);
+    }
+    const responseSize =
+      typeof answer === "object" ? jsonSize(answer) : undefined;
+    if (responseSize !== undefined) {
+      span.setAttribute(VERCEL_RPC_ATTRIBUTES.responseSize, responseSize);
+    }
+  }
   span.end();
 }
 
@@ -338,7 +346,7 @@ function readInboundMessage(
     ambiguous: false,
     protocolVersion: protocolVersion(meta?.[PROTOCOL_VERSION_META_KEY]),
     clientTrace: clientTraceFrom(meta),
-    size: jsonSize(received),
+    received,
     startTime: Date.now(),
     parentContext: tracing.activeContext(),
   };
