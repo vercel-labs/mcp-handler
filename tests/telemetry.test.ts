@@ -165,6 +165,8 @@ describe("MCP message spans", () => {
       "jsonrpc.request.id": "7",
       ...caller,
       "vercel.rpc.outcome": "success",
+      "vercel.rpc.request.size": expect.any(Number),
+      "vercel.rpc.response.size": expect.any(Number),
       ...attributes,
     });
     // Requests the server could not serve are the caller's mistake, not a
@@ -398,6 +400,7 @@ describe("MCP message spans", () => {
       "mcp.method.name": "notifications/initialized",
       ...caller,
       "vercel.rpc.outcome": "success",
+      "vercel.rpc.request.size": expect.any(Number),
     });
   });
 

@@ -46,6 +46,8 @@ type InboundMessage = {
   clientTrace?: SpanContext;
   /** Why the tool failed, as the tool reported with `experimental_setToolOutcome`. */
   reportedFailure?: ToolFailure;
+  /** Bytes of the message as JSON, when it could be measured. */
+  size?: number;
   startTime: number;
   parentContext: unknown;
 };
@@ -192,6 +194,22 @@ function targetOf(
   return undefined;
 }
 
+const utf8 = new TextEncoder();
+
+/**
+ * Bytes of a JSON-RPC message as UTF-8 JSON, the form it has on the wire
+ * apart from framing. OpenTelemetry names no attribute for the size of an RPC
+ * or MCP message, and Vercel removes tool arguments and results from spans
+ * before storing them, so the size has to be measured here.
+ */
+function jsonSize(message: unknown): number | undefined {
+  try {
+    return utf8.encode(JSON.stringify(message)).length;
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * The revision the message was served with: the one `initialize` negotiated,
  * or the one a 2026-07-28 envelope names.
@@ -269,6 +287,15 @@ function writeMessageSpan(
   if (typeof errorCode === "number") {
     attributes["rpc.response.status_code"] = String(errorCode);
   }
+  if (message.size !== undefined) {
+    attributes[VERCEL_RPC_ATTRIBUTES.requestSize] = message.size;
+  }
+  if (typeof answer === "object") {
+    const responseSize = jsonSize(answer);
+    if (responseSize !== undefined) {
+      attributes[VERCEL_RPC_ATTRIBUTES.responseSize] = responseSize;
+    }
+  }
 
   // Only the server's own failures are span errors. A request the server
   // could not serve, invalid arguments and a client going away are the
@@ -311,6 +338,7 @@ function readInboundMessage(
     ambiguous: false,
     protocolVersion: protocolVersion(meta?.[PROTOCOL_VERSION_META_KEY]),
     clientTrace: clientTraceFrom(meta),
+    size: jsonSize(received),
     startTime: Date.now(),
     parentContext: tracing.activeContext(),
   };
