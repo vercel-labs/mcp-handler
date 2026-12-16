@@ -2,7 +2,7 @@
  * Bounded values for MCP span attributes, so Vercel's RPC metrics can group by
  * them. Every value comes from a fixed vocabulary or a validated format. Tool
  * arguments, results, error messages, user IDs and raw user agents never
- * become attributes.
+ * become attributes. The size of a message is a number, not its content.
  *
  * The keys follow the OpenTelemetry MCP semantic conventions, plus the
  * `vercel.rpc.*` keys Vercel observability shares across RPC-style protocols
@@ -14,6 +14,8 @@ export const VERCEL_RPC_ATTRIBUTES = {
   clientName: "vercel.rpc.client.name",
   route: "vercel.rpc.route",
   authOutcome: "vercel.rpc.auth.outcome",
+  requestSize: "vercel.rpc.request.size",
+  responseSize: "vercel.rpc.response.size",
 } as const;
 
 /**

@@ -131,6 +131,132 @@ describe("message outcomes", () => {
   });
 });
 
+describe("message sizes", () => {
+  const bytes = (message: unknown) =>
+    Buffer.byteLength(JSON.stringify(message), "utf8");
+
+  it("records the bytes of the request and of the response as JSON", async () => {
+    const transport = await tracedTransport();
+    const request = {
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: { name: "search", arguments: { query: "café ☕" } },
+    };
+    const response = {
+      jsonrpc: "2.0",
+      id: 1,
+      result: { content: [{ type: "text", text: "résumé ".repeat(2_000) }] },
+    };
+    transport.onmessage!(request);
+    await transport.send(response);
+
+    const { attributes } = onlySpan();
+    expect(attributes["vercel.rpc.request.size"]).toBe(bytes(request));
+    expect(attributes["vercel.rpc.response.size"]).toBe(bytes(response));
+    // Bytes, not characters: the accents and the emoji take more than one.
+    expect(bytes(request)).toBeGreaterThan(JSON.stringify(request).length);
+    expect(JSON.stringify(attributes)).not.toContain("café");
+    expect(JSON.stringify(attributes)).not.toContain("résumé");
+  });
+
+  it("records the size of an error response", async () => {
+    const transport = await tracedTransport();
+    const response = {
+      jsonrpc: "2.0",
+      id: 1,
+      error: { code: -32602, message: "Unknown tool" },
+    };
+    transport.onmessage!({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: { name: "missing" },
+    });
+    await transport.send(response);
+
+    expect(onlySpan().attributes["vercel.rpc.response.size"]).toBe(
+      bytes(response),
+    );
+  });
+
+  it("records no response size when the connection closes first", async () => {
+    const transport = await tracedTransport();
+    const request = { jsonrpc: "2.0", id: 1, method: "tools/list" };
+    transport.onmessage!(request);
+    transport.onclose!();
+
+    const { attributes } = onlySpan();
+    expect(attributes["vercel.rpc.request.size"]).toBe(bytes(request));
+    expect(attributes).not.toHaveProperty("vercel.rpc.response.size");
+  });
+
+  it("records only the request size of a notification", async () => {
+    const transport = await tracedTransport();
+    const notification = {
+      jsonrpc: "2.0",
+      method: "notifications/initialized",
+    };
+    transport.onmessage!(notification);
+
+    const { attributes } = onlySpan();
+    expect(attributes["vercel.rpc.request.size"]).toBe(bytes(notification));
+    expect(attributes).not.toHaveProperty("vercel.rpc.response.size");
+  });
+
+  it("measures nothing for a span that is not recorded", async () => {
+    let serialized = 0;
+    const transport: FakeTransport = { send: async () => {} };
+    const server = {
+      connect: async (connected: FakeTransport) => {
+        connected.onmessage = () => {};
+      },
+    } as unknown as McpServer;
+    const unsampled = {
+      isRecording: () => false,
+      setAttribute: () => {
+        throw new Error("an unrecorded span takes no size");
+      },
+      setStatus: () => {},
+      end: () => {},
+    };
+    traceMcpMessages(server, {
+      tracing: {
+        tracer: { startSpan: () => unsampled },
+        activeContext: () => undefined,
+      },
+      callerAttributes: {},
+    });
+    await server.connect(transport as never);
+
+    transport.onmessage!({ jsonrpc: "2.0", id: 1, method: "tools/list" });
+    await transport.send({
+      jsonrpc: "2.0",
+      id: 1,
+      result: {
+        toJSON() {
+          serialized += 1;
+          return {};
+        },
+      },
+    });
+
+    expect(serialized).toBe(0);
+  });
+
+  it("still records the span of a message that cannot be measured", async () => {
+    const transport = await tracedTransport();
+    const circular: Record<string, unknown> = {};
+    circular.self = circular;
+    transport.onmessage!({ jsonrpc: "2.0", id: 1, method: "tools/list" });
+    await transport.send({ jsonrpc: "2.0", id: 1, result: circular });
+
+    const span = onlySpan();
+    expect(span.attributes).toMatchObject({ "vercel.rpc.outcome": "success" });
+    expect(span.attributes).not.toHaveProperty("vercel.rpc.response.size");
+  });
+});
+
 describe("mcpClientName", () => {
   it.each([
     ["node", "https://claude.ai/oauth/client.json", "claude"],

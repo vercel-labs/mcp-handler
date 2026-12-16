@@ -78,6 +78,8 @@ Every MCP message gets one `SERVER` span named `{method}`, or
 | `vercel.rpc.auth.outcome` | `authorized` with a token verified by `withMcpAuth`, otherwise `anonymous`                       |
 | `error.type`              | On failure: `invalid_request`, `not_found`, `forbidden`, `rate_limited`, `cancelled` or `internal_error` |
 | `rpc.response.status_code`| The JSON-RPC error code, when the answer is an error                                             |
+| `vercel.rpc.request.size` | Bytes of the request or notification, serialized as compact UTF-8 JSON                           |
+| `vercel.rpc.response.size`| Bytes of the response, serialized the same way; absent on notifications and when the connection closed first |
 
 A JSON-RPC parse, request, method or params error (including an unknown tool
 or prompt), a missing client capability, an unsupported protocol version,
@@ -110,6 +112,15 @@ semantic conventions suggest the client's trace as the parent instead, but
 then a client could make your server record spans your own sampling would
 drop. As a link, a span is recorded exactly when the request is sampled, so
 Vercel's counts follow your sampling rule.
+
+The two sizes are how large each JSON-RPC message is, so you can see which
+tools send an agent the most data. A size is a number: the arguments and the
+result themselves are never recorded. Both count the whole message, including
+its JSON-RPC envelope and `_meta`, and not the HTTP body, which can carry
+several messages or a stream. A message is measured as compact JSON, so a
+pretty-printed request weighs less here than it did on the wire. Sizes are
+measured only for spans that are recorded: an unsampled request costs nothing. Notifications the server sends while a request
+runs, such as progress, are not part of the response size.
 
 `mcp-handler` never records tool arguments, results, error messages, user IDs
 or raw user agents. Tool and prompt names are recorded only when the server
