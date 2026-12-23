@@ -158,14 +158,13 @@ export function initializeMcpApiHandler(
         reportAttributes,
         onFeedback:
           onEvent &&
-          ((feedback) => {
+          ((feedback) =>
             onEvent(
               createEvent<McpFeedbackEvent>({
                 type: "FEEDBACK_RECEIVED",
                 feedback,
               }),
-            );
-          }),
+            )),
       });
       return server;
     },

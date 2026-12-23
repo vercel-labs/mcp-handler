@@ -226,8 +226,8 @@ email addresses and common credentials (bearer tokens, JWTs, and API keys
 with a known prefix) are replaced with `[redacted]`. That catches common
 shapes, not everything, so treat the text as something a user's data can be
 in. The `REQUEST_RECEIVED` event still carries the request as the client sent
-it, as it does for every tool. An `onEvent` that throws does not fail the
-agent's call.
+it, as it does for every tool. An `onEvent` that throws or rejects does not
+fail the agent's call.
 
 The tool is added only when a report has somewhere to go: spans are written,
 or `onEvent` is set. If your server already registers a tool named

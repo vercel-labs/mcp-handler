@@ -292,13 +292,13 @@ describe("experimental_feedback with onEvent", () => {
     const { handler, events } = handlerCollectingFeedback();
 
     await sendFeedback(handler, {
-      task: "x".repeat(5000),
+      task: "word ".repeat(1000),
       expected: "   ",
       actual: { nested: "object" },
       note: "not a field of the tool",
     });
 
-    expect(events[0].feedback).toEqual({ task: "x".repeat(2000) });
+    expect(events[0].feedback).toEqual({ task: "word ".repeat(400).trim() });
   });
 
   it("removes a credential that crosses the length limit whole", async () => {
@@ -313,6 +313,29 @@ describe("experimental_feedback with onEvent", () => {
     expect(actual).toHaveLength(2000);
     expect(actual).not.toContain("ghp_");
     expect(actual.startsWith(`${padding} [redact`)).toBe(true);
+  });
+
+  it("drops a credential that the read limit cuts in half", async () => {
+    const { handler, events } = handlerCollectingFeedback();
+    const padding = "x".repeat(1900);
+    const token = `eyJhbGciOiJIUzI1NiJ9.${"a".repeat(700)}.signature0123456789`;
+
+    await sendFeedback(handler, { actual: `${padding} ${token}` });
+
+    expect(events[0].feedback.actual).toBe(padding);
+  });
+
+  it("drops a credential pulled into reach by an earlier removal", async () => {
+    const { handler, events } = handlerCollectingFeedback();
+    const filler = "y ".repeat(900);
+
+    await sendFeedback(handler, {
+      actual: `Bearer ${"a".repeat(700)} ${filler}ghp_abcdefghijklmnopqrstuvwxyz0123456789`,
+    });
+
+    const actual = events[0].feedback.actual ?? "";
+    expect(actual.startsWith("[redacted] y y")).toBe(true);
+    expect(actual).not.toContain("ghp_");
   });
 
   it("leaves out a model that looks like a credential", async () => {
@@ -350,6 +373,21 @@ describe("experimental_feedback with onEvent", () => {
     expect(answer.result?.isError).toBeFalsy();
     expect(answer.result?.content?.[0].text).toBe("Feedback recorded.");
     expect(feedbackAttributes()).toEqual({ "vercel.mcp.feedback.type": "bug" });
+  });
+
+  it("answers the agent when an async onEvent rejects", async () => {
+    const handler = handlerWith({
+      experimental_feedback: true,
+      onEvent: async (event: McpEvent) => {
+        if (event.type === "FEEDBACK_RECEIVED") {
+          throw new Error("the app's callback broke");
+        }
+      },
+    });
+
+    const answer = await sendFeedback(handler, { type: "bug" });
+
+    expect(answer.result?.content?.[0].text).toBe("Feedback recorded.");
   });
 
   it("adds the tool with telemetry off, and hands over the report", async () => {

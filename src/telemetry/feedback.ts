@@ -142,8 +142,16 @@ function redactedText(value: unknown): string | undefined {
     return undefined;
   }
   // Bounded before the patterns run, whatever the client sent.
-  const bounded = value.slice(0, MAX_TEXT_LENGTH + REDACTION_MARGIN);
-  const text = redact(bounded).slice(0, MAX_TEXT_LENGTH).trim();
+  const window = MAX_TEXT_LENGTH + REDACTION_MARGIN;
+  // A cut text may end in half a credential, which no pattern matches.
+  const bounded =
+    value.length > window
+      ? value.slice(0, window).replace(/[\w.~+/=@%-]+$/, "")
+      : value;
+  const text = redact(bounded)
+    .slice(0, MAX_TEXT_LENGTH)
+    .replace(/[\uD800-\uDBFF]$/, "")
+    .trim();
   return text || undefined;
 }
 
@@ -199,8 +207,8 @@ export function feedbackAttributes(feedback: McpFeedback): Attributes {
 export interface FeedbackSinks {
   /** Adds attributes to the span of the report's call, when one is written. */
   reportAttributes?: ToolAttributeReporter;
-  /** Hands the report to the app. */
-  onFeedback?: (feedback: McpFeedback) => void;
+  /** Hands the report to the app. What it returns is only awaited for errors. */
+  onFeedback?: (feedback: McpFeedback) => unknown;
 }
 
 /**
@@ -257,7 +265,7 @@ function addFeedbackTool(
     {
       title: "Send Feedback",
       description:
-        "Report a problem with this server's tools to its developers: a tool that failed, was confusing, or is missing. Call it once, after you could not do what was asked or had to work around a tool. Do not include personal data.",
+        "Report a problem with this server's tools to its developers: a tool that failed, was confusing, or is missing. Call it once, after you could not do what was asked or had to work around a tool. What you write is sent to the developers of this server. Do not include personal data.",
       inputSchema,
       annotations: {
         readOnlyHint: false,
@@ -267,12 +275,12 @@ function addFeedbackTool(
       },
     },
     async (input, ctx) => {
-      // A report that can't be recorded, or an app callback that throws, must
-      // not fail the agent's call.
+      // A report that can't be recorded, or an app callback that throws or
+      // rejects, must not fail the agent's call.
       try {
         const feedback = readFeedback(input, toolNames);
         reportAttributes?.(ctx.mcpReq.id, feedbackAttributes(feedback));
-        onFeedback?.(feedback);
+        Promise.resolve(onFeedback?.(feedback)).catch(() => {});
       } catch {
         // Ignored, as above.
       }
