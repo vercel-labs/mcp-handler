@@ -148,6 +148,20 @@ export function registerFeedbackTool(
   if (toolNames.has(FEEDBACK_TOOL_NAME)) {
     return false;
   }
+  try {
+    addFeedbackTool(server, toolNames, report);
+    return true;
+  } catch {
+    // Feedback is an extra: failing to add it must never break the server.
+    return false;
+  }
+}
+
+function addFeedbackTool(
+  server: McpServer,
+  toolNames: ReadonlySet<string>,
+  report: ToolAttributeReporter,
+): void {
   server.registerTool(
     FEEDBACK_TOOL_NAME,
     {
@@ -173,5 +187,4 @@ export function registerFeedbackTool(
       };
     },
   );
-  return true;
 }

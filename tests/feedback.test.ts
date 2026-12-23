@@ -178,6 +178,20 @@ describe("experimental_feedback", () => {
     expect(feedbackAttributes()).toEqual({});
   });
 
+  it("keeps serving when a tool is renamed to send_feedback", async () => {
+    const handler = handlerWith({ experimental_feedback: true }, (server) => {
+      server
+        .registerTool("report", {}, async () => ({
+          content: [{ type: "text" as const, text: "mine" }],
+        }))
+        .update({ name: "send_feedback" });
+    });
+
+    expect(await toolNames(handler)).toEqual(["search", "send_feedback"]);
+    const result = await sendFeedback(handler, { type: "bug" });
+    expect(result.result?.content?.[0]?.text).toBe("mine");
+  });
+
   it("adds no feedback tool when telemetry is off", async () => {
     const handler = handlerWith({
       experimental_feedback: true,
