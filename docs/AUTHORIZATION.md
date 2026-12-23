@@ -182,8 +182,11 @@ infer permissions from tool descriptions or convert downstream API failures into
 scope upgrades. Existing resource-level permission checks still apply.
 
 Set `required: true` when authentication is mandatory: `requiredScopes` alone
-continues to allow requests for which `verifyToken` returns `undefined`. Omit
-`requiredScopes` or pass an empty array to omit the challenge's `scope` parameter.
+continues to allow requests that present no Bearer token and for which
+`verifyToken` returns `undefined`. A request that does present a Bearer token
+the verifier rejects is answered with `401 invalid_token`, even when
+authentication is optional. Omit `requiredScopes` or pass an empty array to omit
+the challenge's `scope` parameter.
 
 ## CIMD (Client ID Metadata Documents)
 

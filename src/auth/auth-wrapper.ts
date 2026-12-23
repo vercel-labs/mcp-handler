@@ -79,6 +79,12 @@ export function withMcpAuth(
       }
 
       if (!authInfo) {
+        // Optional auth may omit credentials, but a presented Bearer token that
+        // the verifier rejects is invalid. Expired AuthInfo is already 401
+        // below; an invalid token must not fall through as anonymous.
+        if (bearerToken) {
+          throw new OAuthError(OAuthErrorCode.InvalidToken, "Invalid token");
+        }
         return handler(req);
       }
 

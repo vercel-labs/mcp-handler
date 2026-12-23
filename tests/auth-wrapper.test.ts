@@ -211,6 +211,29 @@ describe("withMcpAuth authorization challenges", () => {
     expect((await handler(new Request(endpoint))).status).toBe(200);
     expect(execute).toHaveBeenCalledOnce();
   });
+
+  it("returns 401 when an optional-auth request presents a rejected Bearer token", async () => {
+    const execute = vi.fn(() => new Response("ok"));
+    const handler = withMcpAuth(execute, async () => undefined, {
+      requiredScopes,
+    });
+
+    const response = await handler(
+      new Request(endpoint, {
+        headers: { authorization: "Bearer rejected-token" },
+      }),
+    );
+
+    expect(response.status).toBe(401);
+    expect(response.headers.get("www-authenticate")).toContain(
+      'error="invalid_token"',
+    );
+    expect(await response.json()).toEqual({
+      error: "invalid_token",
+      error_description: "Invalid token",
+    });
+    expect(execute).not.toHaveBeenCalled();
+  });
 });
 
 describe.each(["2025-11-25", "2026-07-28"])(
