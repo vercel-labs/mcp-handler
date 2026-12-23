@@ -20,7 +20,12 @@ import {
   instrumentMcpServer,
   type McpTelemetryOptions,
 } from "../telemetry";
-import { registerFeedbackTool, trackToolNames } from "../telemetry/feedback";
+import {
+  registerFeedbackTool,
+  trackToolNames,
+  withFeedbackInstructions,
+} from "../telemetry/feedback";
+import { getMcpTracing } from "../telemetry/otel-api";
 
 export type { McpTelemetryOptions };
 
@@ -74,7 +79,9 @@ export type McpHandlerOptions = McpServerOptions & {
    * Adds a `send_feedback` tool that agents call to report a tool that failed,
    * was confusing, or is missing. Each report is recorded on its MCP span as
    * `vercel.mcp.feedback.*` attributes, for Vercel's MCP observability, and
-   * handed to `onEvent` as a `FEEDBACK_RECEIVED` event with its text.
+   * handed to `onEvent` as a `FEEDBACK_RECEIVED` event. Its text is recorded
+   * too, with emails and common credentials removed. One sentence about the
+   * tool is added to the server's `instructions`.
    *
    * The tool is added only when a report has somewhere to go: spans are
    * written, or `onEvent` is set. A tool of your own named `send_feedback` is
@@ -140,7 +147,17 @@ export function initializeMcpApiHandler(
   // request via the factory.
   const sdkHandler = createSdkMcpHandler(
     async (ctx) => {
-      const server = new McpServer(serverInfo, mcpServerOptions);
+      // Decided before the server exists: its instructions are fixed then.
+      const canTakeFeedback =
+        experimental_feedback &&
+        (onEvent !== undefined ||
+          (telemetryRoute !== undefined && getMcpTracing() !== undefined));
+      const server = new McpServer(
+        serverInfo,
+        canTakeFeedback
+          ? withFeedbackInstructions(mcpServerOptions)
+          : mcpServerOptions,
+      );
       let reportAttributes;
       if (telemetryRoute !== undefined) {
         reportAttributes = instrumentMcpServer(server, ctx, telemetryRoute);

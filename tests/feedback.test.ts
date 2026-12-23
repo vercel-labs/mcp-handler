@@ -49,10 +49,20 @@ async function send(handler: Handler, method: string, params?: object) {
   return JSON.parse(line ? line.slice("data:".length) : text) as {
     result?: {
       isError?: boolean;
+      instructions?: string;
       tools?: Array<{ name: string; inputSchema: { properties?: object } }>;
       content?: Array<{ text: string }>;
     };
   };
+}
+
+async function instructions(handler: Handler): Promise<string | undefined> {
+  const initialized = await send(handler, "initialize", {
+    protocolVersion: "2025-06-18",
+    capabilities: {},
+    clientInfo: { name: "test", version: "0.0.0" },
+  });
+  return initialized.result?.instructions;
 }
 
 function sendFeedback(handler: Handler, report: unknown) {
@@ -255,19 +265,49 @@ describe("experimental_feedback with onEvent", () => {
     });
   });
 
-  it("keeps the text off the span", async () => {
+  it("records the text on the span, without emails and credentials", async () => {
     const { handler } = handlerCollectingFeedback();
 
     await sendFeedback(handler, {
       type: "bug",
-      task: "Find the refund policy",
-      actual: "search timed out",
+      task: "Find the refund policy for jane@example.com",
+      expected: "The policy",
+      actual: "search timed out with Bearer abcdefghijklmnopqrstuvwxyz",
     });
 
-    expect(feedbackAttributes()).toEqual({ "vercel.mcp.feedback.type": "bug" });
-    const [span] = exporter.getFinishedSpans();
-    expect(JSON.stringify(span.attributes)).not.toContain("refund");
-    expect(JSON.stringify(span.attributes)).not.toContain("timed out");
+    expect(feedbackAttributes()).toEqual({
+      "vercel.mcp.feedback.type": "bug",
+      "vercel.mcp.feedback.task": "Find the refund policy for [redacted]",
+      "vercel.mcp.feedback.expected": "The policy",
+      "vercel.mcp.feedback.actual": "search timed out with [redacted]",
+    });
+  });
+
+  it("finds the tool behind a client's prefix or in a list of tools", async () => {
+    const { handler, events } = handlerCollectingFeedback();
+
+    await sendFeedback(handler, { tool: "mcp__store__search" });
+    await sendFeedback(handler, { tool: "export_csv; search, other" });
+    await sendFeedback(handler, { tool: "research" });
+
+    expect(events.map((event) => event.feedback.tool)).toEqual([
+      "search",
+      "search",
+      undefined,
+    ]);
+  });
+
+  it("tells the client about the tool in the server's instructions", async () => {
+    const withFeedback = handlerWith({
+      experimental_feedback: true,
+      instructions: "Ask before placing an order.",
+    });
+    const without = handlerWith({ instructions: "Ask before placing an order." });
+
+    expect(await instructions(withFeedback)).toBe(
+      "Ask before placing an order.\n\nIf one of this server's tools fails, is confusing, or is missing, call the send_feedback tool once to tell the server's developers.",
+    );
+    expect(await instructions(without)).toBe("Ask before placing an order.");
   });
 
   it("removes emails and credentials from the text", async () => {
