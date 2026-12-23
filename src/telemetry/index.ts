@@ -1,7 +1,11 @@
 import type { McpRequestContext, McpServer } from "@modelcontextprotocol/server";
 import { mcpClientName, protocolVersion, VERCEL_RPC_ATTRIBUTES } from "./attributes";
 import type { EventTelemetry } from "./event-spans";
-import { traceMcpMessages, type ToolFailureReporter } from "./message-spans";
+import {
+  traceMcpMessages,
+  type ToolAttributeReporter,
+  type ToolFailureReporter,
+} from "./message-spans";
 import { getMcpTracing, type Attributes } from "./otel-api";
 
 interface TelemetryRegistry {
@@ -85,24 +89,30 @@ function callerAttributes(ctx: McpRequestContext, route: string): Attributes {
 /**
  * Writes one span per MCP message `server` handles, when the app registered
  * an OpenTelemetry tracer provider. Does nothing otherwise.
+ *
+ * Returns how a tool of this server adds attributes to its own call's span,
+ * or `undefined` when no span is written.
  */
 export function instrumentMcpServer(
   server: McpServer,
   ctx: McpRequestContext,
   route: string,
-): void {
+): ToolAttributeReporter | undefined {
   try {
     const tracing = getMcpTracing();
     if (!tracing) {
-      return;
+      return undefined;
     }
     const caller = callerAttributes(ctx, route);
-    const reportFailure = traceMcpMessages(server, {
+    const reporters = traceMcpMessages(server, {
       tracing,
       callerAttributes: caller,
     });
     if (ctx.requestInfo) {
-      telemetryRegistry().failureReporters.set(ctx.requestInfo, reportFailure);
+      telemetryRegistry().failureReporters.set(
+        ctx.requestInfo,
+        reporters.failure,
+      );
     }
     telemetryRegistry().servers.set(server, {
       tracing,
@@ -112,8 +122,10 @@ export function instrumentMcpServer(
           caller[VERCEL_RPC_ATTRIBUTES.clientName],
       },
     });
+    return reporters.attributes;
   } catch {
     // A broken tracer provider must never break the server.
+    return undefined;
   }
 }
 

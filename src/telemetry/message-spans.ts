@@ -46,6 +46,8 @@ type InboundMessage = {
   clientTrace?: SpanContext;
   /** Why the tool failed, as the tool reported with `experimental_setToolOutcome`. */
   reportedFailure?: ToolFailure;
+  /** What the tool call says about itself, as the tool reported. */
+  reportedAttributes?: Attributes;
   /** The message itself, kept only to measure it if its span is recorded. */
   received: JSONRPCMessage;
   startTime: number;
@@ -66,6 +68,22 @@ export type ToolFailureReporter = (
   requestId: RequestId,
   failure: ToolFailure,
 ) => boolean;
+
+/**
+ * Adds attributes to the span of the pending call with this request ID. The
+ * caller bounds every value. Returns `false` when there is no single such
+ * call.
+ */
+export type ToolAttributeReporter = (
+  requestId: RequestId,
+  attributes: Attributes,
+) => boolean;
+
+/** How a tool handler reaches the span of the call it is answering. */
+export interface ToolReporters {
+  failure: ToolFailureReporter;
+  attributes: ToolAttributeReporter;
+}
 
 type Answer = Extract<JSONRPCMessage, { id: RequestId }> & {
   result?: {
@@ -263,6 +281,7 @@ function writeMessageSpan(
 
   const target = targetOf(message, answer);
   const attributes: Attributes = {
+    ...message.reportedAttributes,
     "mcp.method.name": message.method,
     ...callerAttributes,
     [VERCEL_RPC_ATTRIBUTES.outcome]: outcome,
@@ -371,7 +390,7 @@ export interface TracedServer {
 export function traceMcpMessages(
   server: McpServer,
   traced: TracedServer,
-): ToolFailureReporter {
+): ToolReporters {
   const { tracing } = traced;
   // Messages waiting for an answer, oldest first for each ID. Answers take
   // them in order through a cursor rather than `shift()`, so a batch that
@@ -467,14 +486,35 @@ export function traceMcpMessages(
     };
   };
 
-  return (requestId, failure) => {
+  /** The one pending call with this ID, or none when it can't be matched. */
+  const singleCall = (requestId: RequestId): InboundMessage | undefined => {
     const pending = unanswered.get(requestId);
     // With two pending calls under one ID, the report can't be matched.
-    const isSingleCall = pending !== undefined && pending.messages.length === 1;
-    if (!isSingleCall) {
-      return false;
+    if (pending?.messages.length !== 1) {
+      return undefined;
     }
-    pending.messages[0].reportedFailure = failure;
-    return true;
+    return pending.messages[0];
+  };
+
+  return {
+    failure: (requestId, failure) => {
+      const message = singleCall(requestId);
+      if (!message) {
+        return false;
+      }
+      message.reportedFailure = failure;
+      return true;
+    },
+    attributes: (requestId, attributes) => {
+      const message = singleCall(requestId);
+      if (!message) {
+        return false;
+      }
+      message.reportedAttributes = {
+        ...message.reportedAttributes,
+        ...attributes,
+      };
+      return true;
+    },
   };
 }

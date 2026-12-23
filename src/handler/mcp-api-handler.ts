@@ -19,6 +19,7 @@ import {
   instrumentMcpServer,
   type McpTelemetryOptions,
 } from "../telemetry";
+import { registerFeedbackTool, trackToolNames } from "../telemetry/feedback";
 
 export type { McpTelemetryOptions };
 
@@ -68,6 +69,19 @@ export type McpHandlerOptions = McpServerOptions & {
    * Set to `false` to write none.
    */
   telemetry?: false | McpTelemetryOptions;
+  /**
+   * Adds a `send_feedback` tool that agents call to report a tool that failed,
+   * was confusing, or is missing. Each report is recorded on its MCP span as
+   * `vercel.mcp.feedback.*` attributes, for Vercel's MCP observability.
+   *
+   * The tool is added only when spans are written: with `telemetry: false` or
+   * no tracer provider, clients don't see it. A tool of your own named
+   * `send_feedback` is left as it is.
+   *
+   * @experimental
+   * @default false
+   */
+  experimental_feedback?: boolean;
 };
 
 export function initializeMcpApiHandler(
@@ -86,6 +100,7 @@ export function initializeMcpApiHandler(
     maxSubscriptions,
     experimental_webMcp,
     telemetry,
+    experimental_feedback = false,
     ...mcpServerOptions
   } = options;
 
@@ -124,10 +139,18 @@ export function initializeMcpApiHandler(
   const sdkHandler = createSdkMcpHandler(
     async (ctx) => {
       const server = new McpServer(serverInfo, mcpServerOptions);
+      let reportAttributes;
       if (telemetryRoute !== undefined) {
-        instrumentMcpServer(server, ctx, telemetryRoute);
+        reportAttributes = instrumentMcpServer(server, ctx, telemetryRoute);
       }
+      // Without a span to record it on, a report would go nowhere.
+      if (!experimental_feedback || !reportAttributes) {
+        await initializeServer(server);
+        return server;
+      }
+      const toolNames = trackToolNames(server);
       await initializeServer(server);
+      registerFeedbackTool(server, toolNames, reportAttributes);
       return server;
     },
     {
