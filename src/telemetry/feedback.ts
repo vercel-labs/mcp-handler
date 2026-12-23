@@ -2,15 +2,18 @@ import type {
   McpServer,
   StandardSchemaWithJSON,
 } from "@modelcontextprotocol/server";
+import type { McpFeedback } from "../lib/log-helper";
 import type { ToolAttributeReporter } from "./message-spans";
 import type { Attributes } from "./otel-api";
 
 /**
  * The feedback tool: an agent reports that the server's tools were missing,
- * broken or confusing, and the report becomes attributes of that call's span.
- * Every attribute is bounded: a value from a fixed set, the name of a tool the
- * server registered, or a short model name. Nothing else the agent sends is
- * recorded.
+ * broken or confusing. The report goes two ways:
+ *
+ * - Its bounded fields become attributes of that call's span: a value from a
+ *   fixed set, the name of a tool the server registered, or a short model
+ *   name. The text of a report never becomes an attribute.
+ * - The whole report, text included, goes to the app's `onEvent`.
  */
 
 export const FEEDBACK_TOOL_NAME = "send_feedback";
@@ -27,6 +30,23 @@ const FEEDBACK_IMPACTS = ["blocked", "worked_around", "minor"] as const;
 /** Model names are the agent's own claim, so only their shape is checked. */
 const MODEL_NAME = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,63}$/;
 const MAX_TOOL_NAME_LENGTH = 128;
+const MAX_TEXT_LENGTH = 2000;
+const TEXT_FIELDS = ["task", "expected", "actual"] as const;
+const REDACTED = "[redacted]";
+
+/**
+ * What a report's text is most likely to leak: an email address, or a
+ * credential copied from an error or a log. This catches common shapes only;
+ * the tool also asks the agent to leave personal data out.
+ */
+const REDACTED_PATTERNS = [
+  /[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+/g,
+  /\bBearer\s+[A-Za-z0-9._~+/-]{16,}=*/gi,
+  /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g,
+  /\b(?:sk|pk|rk)[-_][A-Za-z0-9_-]{16,}/g,
+  /\b(?:gh[pousr]_|github_pat_|npm_|xox[abprs]-)[A-Za-z0-9_-]{16,}/g,
+  /\bAKIA[A-Z0-9]{16}\b/g,
+];
 
 const INPUT_JSON_SCHEMA = {
   type: "object",
@@ -52,6 +72,21 @@ const INPUT_JSON_SCHEMA = {
       type: "string",
       maxLength: 64,
       description: "The model sending this feedback, such as claude-opus-5-6.",
+    },
+    task: {
+      type: "string",
+      maxLength: MAX_TEXT_LENGTH,
+      description: "What you were trying to do, in general terms.",
+    },
+    expected: {
+      type: "string",
+      maxLength: MAX_TEXT_LENGTH,
+      description: "What you expected the tools to do.",
+    },
+    actual: {
+      type: "string",
+      maxLength: MAX_TEXT_LENGTH,
+      description: "What happened instead, including the error text.",
     },
   },
 } as const;
@@ -88,29 +123,69 @@ function oneOf<T extends string>(
   return values.find((allowed) => allowed === value);
 }
 
-/** The span attributes of a report, leaving out what isn't bounded. */
-export function feedbackAttributes(
+/** A report's text, cut to its limit, with emails and credentials removed. */
+function redactedText(value: unknown): string | undefined {
+  if (typeof value !== "string") {
+    return undefined;
+  }
+  // Cut first, so the patterns never run over more than the limit.
+  let text = value.slice(0, MAX_TEXT_LENGTH);
+  for (const pattern of REDACTED_PATTERNS) {
+    text = text.replace(pattern, REDACTED);
+  }
+  text = text.trim();
+  return text || undefined;
+}
+
+/** A report as the app receives it, leaving out what the tool doesn't define. */
+export function readFeedback(
   input: FeedbackInput,
   toolNames: ReadonlySet<string>,
-): Attributes {
-  const attributes: Attributes = {};
+): McpFeedback {
+  const feedback: McpFeedback = {};
   const type = oneOf(FEEDBACK_TYPES, input.type);
   if (type) {
-    attributes[FEEDBACK_ATTRIBUTES.type] = type;
+    feedback.type = type;
   }
   const impact = oneOf(FEEDBACK_IMPACTS, input.impact);
   if (impact) {
-    attributes[FEEDBACK_ATTRIBUTES.impact] = impact;
+    feedback.impact = impact;
   }
   // Only a registered tool: names an agent invents are unbounded.
   const { tool, model } = input;
   if (typeof tool === "string" && toolNames.has(tool)) {
-    attributes[FEEDBACK_ATTRIBUTES.tool] = tool;
+    feedback.tool = tool;
   }
   if (typeof model === "string" && MODEL_NAME.test(model)) {
-    attributes[FEEDBACK_ATTRIBUTES.model] = model;
+    feedback.model = model;
+  }
+  for (const field of TEXT_FIELDS) {
+    const text = redactedText(input[field]);
+    if (text) {
+      feedback[field] = text;
+    }
+  }
+  return feedback;
+}
+
+/** The span attributes of a report: its bounded fields, never its text. */
+export function feedbackAttributes(feedback: McpFeedback): Attributes {
+  const attributes: Attributes = {};
+  for (const field of ["type", "impact", "tool", "model"] as const) {
+    const value = feedback[field];
+    if (value) {
+      attributes[FEEDBACK_ATTRIBUTES[field]] = value;
+    }
   }
   return attributes;
+}
+
+/** Where a report goes. At least one of the two is set. */
+export interface FeedbackSinks {
+  /** Adds attributes to the span of the report's call, when one is written. */
+  reportAttributes?: ToolAttributeReporter;
+  /** Hands the report to the app. */
+  onFeedback?: (feedback: McpFeedback) => void;
 }
 
 /**
@@ -143,7 +218,7 @@ export function trackToolNames(server: McpServer): Set<string> {
 export function registerFeedbackTool(
   server: McpServer,
   toolNames: ReadonlySet<string>,
-  report: ToolAttributeReporter,
+  { reportAttributes, onFeedback }: FeedbackSinks,
 ): boolean {
   if (toolNames.has(FEEDBACK_TOOL_NAME)) {
     return false;
@@ -163,10 +238,14 @@ export function registerFeedbackTool(
       },
     },
     async (input, ctx) => {
+      // A report that can't be recorded, or an app callback that throws, must
+      // not fail the agent's call.
       try {
-        report(ctx.mcpReq.id, feedbackAttributes(input, toolNames));
+        const feedback = readFeedback(input, toolNames);
+        reportAttributes?.(ctx.mcpReq.id, feedbackAttributes(feedback));
+        onFeedback?.(feedback);
       } catch {
-        // A report that can't be recorded must not fail the agent's call.
+        // Ignored, as above.
       }
       return {
         content: [{ type: "text" as const, text: "Feedback recorded." }],
