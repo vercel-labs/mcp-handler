@@ -287,6 +287,32 @@ describe("experimental_feedback with onEvent", () => {
     expect(events[0].feedback).toEqual({ task: "x".repeat(2000) });
   });
 
+  it("removes a credential that crosses the length limit whole", async () => {
+    const { handler, events } = handlerCollectingFeedback();
+    const padding = "x".repeat(1990);
+
+    await sendFeedback(handler, {
+      actual: `${padding} ghp_abcdefghijklmnopqrstuvwxyz0123456789`,
+    });
+
+    const actual = events[0].feedback.actual ?? "";
+    expect(actual).toHaveLength(2000);
+    expect(actual).not.toContain("ghp_");
+    expect(actual.startsWith(`${padding} [redact`)).toBe(true);
+  });
+
+  it("leaves out a model that looks like a credential", async () => {
+    const { handler, events } = handlerCollectingFeedback();
+
+    await sendFeedback(handler, {
+      type: "bug",
+      model: "sk-abcdefghijklmnopqrstuvwx",
+    });
+
+    expect(events[0].feedback).toEqual({ type: "bug" });
+    expect(feedbackAttributes()).toEqual({ "vercel.mcp.feedback.type": "bug" });
+  });
+
   it("leaves out a tool the server does not have", async () => {
     const { handler, events } = handlerCollectingFeedback();
 

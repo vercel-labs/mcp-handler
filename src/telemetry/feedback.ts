@@ -31,6 +31,11 @@ const FEEDBACK_IMPACTS = ["blocked", "worked_around", "minor"] as const;
 const MODEL_NAME = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,63}$/;
 const MAX_TOOL_NAME_LENGTH = 128;
 const MAX_TEXT_LENGTH = 2000;
+/**
+ * How far past the limit the text is read before it is cut, so an email or a
+ * credential that crosses the limit is removed whole instead of cut in half.
+ */
+const REDACTION_MARGIN = 512;
 const TEXT_FIELDS = ["task", "expected", "actual"] as const;
 const REDACTED = "[redacted]";
 
@@ -123,17 +128,22 @@ function oneOf<T extends string>(
   return values.find((allowed) => allowed === value);
 }
 
+function redact(text: string): string {
+  let redacted = text;
+  for (const pattern of REDACTED_PATTERNS) {
+    redacted = redacted.replace(pattern, REDACTED);
+  }
+  return redacted;
+}
+
 /** A report's text, cut to its limit, with emails and credentials removed. */
 function redactedText(value: unknown): string | undefined {
   if (typeof value !== "string") {
     return undefined;
   }
-  // Cut first, so the patterns never run over more than the limit.
-  let text = value.slice(0, MAX_TEXT_LENGTH);
-  for (const pattern of REDACTED_PATTERNS) {
-    text = text.replace(pattern, REDACTED);
-  }
-  text = text.trim();
+  // Bounded before the patterns run, whatever the client sent.
+  const bounded = value.slice(0, MAX_TEXT_LENGTH + REDACTION_MARGIN);
+  const text = redact(bounded).slice(0, MAX_TEXT_LENGTH).trim();
   return text || undefined;
 }
 
@@ -156,7 +166,12 @@ export function readFeedback(
   if (typeof tool === "string" && toolNames.has(tool)) {
     feedback.tool = tool;
   }
-  if (typeof model === "string" && MODEL_NAME.test(model)) {
+  // A credential has the shape of a model name, and this becomes an attribute.
+  const isModelName =
+    typeof model === "string" &&
+    MODEL_NAME.test(model) &&
+    redact(model) === model;
+  if (isModelName) {
     feedback.model = model;
   }
   for (const field of TEXT_FIELDS) {
@@ -223,6 +238,20 @@ export function registerFeedbackTool(
   if (toolNames.has(FEEDBACK_TOOL_NAME)) {
     return false;
   }
+  try {
+    addFeedbackTool(server, toolNames, { reportAttributes, onFeedback });
+    return true;
+  } catch {
+    // Feedback is an extra: failing to add it must never break the server.
+    return false;
+  }
+}
+
+function addFeedbackTool(
+  server: McpServer,
+  toolNames: ReadonlySet<string>,
+  { reportAttributes, onFeedback }: FeedbackSinks,
+): void {
   server.registerTool(
     FEEDBACK_TOOL_NAME,
     {
@@ -252,5 +281,4 @@ export function registerFeedbackTool(
       };
     },
   );
-  return true;
 }
