@@ -66,13 +66,21 @@ const REDACTED = "[redacted]";
  * the tool also asks the agent to leave personal data out.
  */
 const REDACTED_PATTERNS = [
-  /[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+/g,
-  /\bBearer\s+[A-Za-z0-9._~+/-]{16,}=*/gi,
-  /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g,
-  /\b(?:sk|pk|rk)[-_][A-Za-z0-9_-]{16,}/g,
-  /\b(?:gh[pousr]_|github_pat_|npm_|xox[abprs]-)[A-Za-z0-9_-]{16,}/g,
-  /\bAKIA[A-Z0-9]{16}\b/g,
+  // Each pattern can only start a match at the start of a run of its own
+  // characters. Without that, a long run is scanned again from every
+  // position in it, which is quadratic on text a client controls.
+  /(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+/g,
+  /(?<=:\/\/)[^\s/@:]+:[^\s/@]+(?=@)/g,
+  /(?<![A-Za-z0-9])(?:Bearer|Basic)\s+[A-Za-z0-9._~+/-]{16,}=*/gi,
+  /(?<![A-Za-z0-9])eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g,
+  /(?<![A-Za-z0-9])(?:sk|pk|rk)[-_][A-Za-z0-9_-]{16,}/g,
+  /(?<![A-Za-z0-9])(?:gh[pousr]_|github_pat_|npm_|xox[abprs]-)[A-Za-z0-9_-]{16,}/g,
+  /(?<![A-Za-z0-9])AKIA[A-Z0-9]{16}\b/g,
+  /(?<![A-Za-z0-9])(?:password|passwd|secret|token|api[_-]?key)["']?\s*[:=]\s*["']?[^\s"']{8,}/gi,
 ];
+
+/** Control characters, except the line breaks and tabs of ordinary text. */
+const CONTROL_CHARACTERS = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g;
 
 const INPUT_JSON_SCHEMA = {
   type: "object",
@@ -150,10 +158,17 @@ function oneOf<T extends string>(
   return values.find((allowed) => allowed === value);
 }
 
+/** What clients put between their own prefix and a tool's name. */
+const CLIENT_SEPARATORS = ["__", ".", "/", ":"];
+
+/** Quotes, brackets and sentence punctuation an agent may wrap a name in. */
+const SURROUNDING_PUNCTUATION = /^[`'"(\[]+|[`'")\].!?]+$/g;
+
 /**
  * The registered tool a report names. Agents rarely send the bare name: a
  * client prefixes it (`mcp__server__tool`), or the agent lists several. The
- * first one that is a registered tool counts.
+ * first one that is a registered tool counts. A name that only ends like a
+ * tool's, such as `web_search` for `search`, is another tool.
  */
 function namedTool(
   value: unknown,
@@ -162,14 +177,22 @@ function namedTool(
   if (typeof value !== "string") {
     return undefined;
   }
-  for (const part of value.slice(0, MAX_TOOL_VALUE_LENGTH).split(/[\s,;]+/)) {
+  const bounded = value.slice(0, MAX_TOOL_VALUE_LENGTH).trim();
+  // A tool's own name may hold what separates the names of a list.
+  if (toolNames.has(bounded)) {
+    return bounded;
+  }
+  for (const listed of bounded.split(/[\s,;]+/)) {
+    const part = listed.replace(SURROUNDING_PUNCTUATION, "");
     if (toolNames.has(part)) {
       return part;
     }
     let longest: string | undefined;
     for (const name of toolNames) {
-      const prefixEnd = part.charAt(part.length - name.length - 1);
-      const isPrefixed = part.endsWith(name) && /[^A-Za-z0-9]/.test(prefixEnd);
+      const prefix = part.slice(0, part.length - name.length);
+      const isPrefixed =
+        part.endsWith(name) &&
+        CLIENT_SEPARATORS.some((separator) => prefix.endsWith(separator));
       if (isPrefixed && name.length > (longest?.length ?? 0)) {
         longest = name;
       }
@@ -199,9 +222,9 @@ function redactedText(value: unknown): string | undefined {
   // A cut text may end in half a credential, which no pattern matches.
   const bounded =
     value.length > window
-      ? value.slice(0, window).replace(/[\w.~+/=@%-]+$/, "")
+      ? value.slice(0, window).replace(/(?<![\w.~+/=@%-])[\w.~+/=@%-]+$/, "")
       : value;
-  const text = redact(bounded)
+  const text = redact(bounded.replace(CONTROL_CHARACTERS, ""))
     .slice(0, MAX_TEXT_LENGTH)
     .replace(/[\uD800-\uDBFF]$/, "")
     .trim();

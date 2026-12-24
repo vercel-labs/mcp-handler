@@ -147,7 +147,9 @@ export function initializeMcpApiHandler(
   // request via the factory.
   const sdkHandler = createSdkMcpHandler(
     async (ctx) => {
-      // Decided before the server exists: its instructions are fixed then.
+      // With no span to record it on and no `onEvent`, a report would go
+      // nowhere. Decided before the server exists: its instructions are fixed
+      // then, so the tool and the sentence about it come and go together.
       const canTakeFeedback =
         experimental_feedback &&
         (onEvent !== undefined ||
@@ -162,10 +164,7 @@ export function initializeMcpApiHandler(
       if (telemetryRoute !== undefined) {
         reportAttributes = instrumentMcpServer(server, ctx, telemetryRoute);
       }
-      // With no span to record it on and no `onEvent`, a report would go
-      // nowhere.
-      const hasFeedbackSink = reportAttributes !== undefined || onEvent;
-      if (!experimental_feedback || !hasFeedbackSink) {
+      if (!canTakeFeedback) {
         await initializeServer(server);
         return server;
       }

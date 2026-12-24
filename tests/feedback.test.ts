@@ -288,13 +288,29 @@ describe("experimental_feedback with onEvent", () => {
 
     await sendFeedback(handler, { tool: "mcp__store__search" });
     await sendFeedback(handler, { tool: "export_csv; search, other" });
-    await sendFeedback(handler, { tool: "research" });
+    await sendFeedback(handler, { tool: "store.search" });
+    await sendFeedback(handler, { tool: "The `search` tool." });
 
     expect(events.map((event) => event.feedback.tool)).toEqual([
       "search",
       "search",
-      undefined,
+      "search",
+      "search",
     ]);
+  });
+
+  it.each([
+    "research",
+    "web_search",
+    "mcp__other__web_search",
+    "advanced-search",
+    "constructor",
+  ])("names no tool for %s, which only ends like one", async (tool) => {
+    const { handler, events } = handlerCollectingFeedback();
+
+    await sendFeedback(handler, { tool });
+
+    expect(events[0].feedback.tool).toBeUndefined();
   });
 
   it("tells the client about the tool in the server's instructions", async () => {
@@ -308,6 +324,16 @@ describe("experimental_feedback with onEvent", () => {
       "Ask before placing an order.\n\nIf one of this server's tools fails, is confusing, or is missing, call the send_feedback tool once to tell the server's developers.",
     );
     expect(await instructions(without)).toBe("Ask before placing an order.");
+  });
+
+  it("leaves the instructions alone when a report would go nowhere", async () => {
+    const handler = handlerWith({
+      experimental_feedback: true,
+      telemetry: false,
+      instructions: "Ask before placing an order.",
+    });
+
+    expect(await instructions(handler)).toBe("Ask before placing an order.");
   });
 
   it("removes emails and credentials from the text", async () => {
@@ -325,6 +351,48 @@ describe("experimental_feedback with onEvent", () => {
       expected: "[redacted] to be accepted",
       actual:
         "401 with [redacted] and [redacted] and [redacted] and [redacted]",
+    });
+  });
+
+  it("removes credentials that follow a name, a scheme or another word", async () => {
+    const { handler, events } = handlerCollectingFeedback();
+
+    await sendFeedback(handler, {
+      task: "Connect to postgres://admin:hunter2secret@localhost:5432/shop",
+      expected: "Authorization: Basic dXNlcjpwYXNzd29yZDEyMzQ= to work",
+      actual:
+        'password=correct-horse-battery and "api_key": "abcdef0123456789" and id_ghp_abcdefghijklmnopqrstuvwxyz0123456789',
+    });
+
+    expect(events[0].feedback).toEqual({
+      task: "Connect to postgres://[redacted]@localhost:5432/shop",
+      expected: "Authorization: [redacted] to work",
+      actual: '[redacted] and "[redacted]" and id_[redacted]',
+    });
+  });
+
+  it("removes control characters and keeps line breaks", async () => {
+    const { handler, events } = handlerCollectingFeedback();
+
+    await sendFeedback(handler, {
+      actual: "first line\nsecond\u0000 line \u001b[31mred\u0007",
+    });
+
+    expect(events[0].feedback.actual).toBe("first line\nsecond line [31mred");
+  });
+
+  it("redacts the same way inside a long run of one character", async () => {
+    const { handler, events } = handlerCollectingFeedback();
+    const run = "a".repeat(1500);
+
+    await sendFeedback(handler, {
+      task: `${run} jane@example.com`,
+      actual: `${run}@example.com`,
+    });
+
+    expect(events[0].feedback).toEqual({
+      task: `${run} [redacted]`,
+      actual: "[redacted]",
     });
   });
 
