@@ -123,8 +123,9 @@ measured only for spans that are recorded: an unsampled request costs nothing. N
 runs, such as progress, are not part of the response size.
 
 `mcp-handler` never records tool arguments, results, error messages, user IDs
-or raw user agents. The one exception is the bounded fields of a
-[feedback report](#feedback-from-agents), when you turn that on. Tool and prompt names are recorded only when the server
+or raw user agents. The exceptions are the bounded fields of a
+[feedback report](#feedback-from-agents) and the
+[intent of a call](#asking-agents-why-they-call-a-tool), when you turn those on. Tool and prompt names are recorded only when the server
 answered with a result or a URL elicitation request, which only a registered
 tool or prompt can send, so names a client invents never become attributes.
 
@@ -241,6 +242,49 @@ out of a view, filter on `gen_ai.tool.name`.
 
 A server that does not use `mcp-handler` can report the same way: register a
 `send_feedback` tool and set these attributes on its `tools/call` span.
+
+## Asking agents why they call a tool
+
+A tool call says what an agent did, not what it was trying to do. With
+`experimental_intent`, every tool gets one more argument, `intent`, where the
+agent writes the user's goal in one sentence:
+
+```ts
+const handler = createMcpHandler(
+  (server) => {
+    server.registerTool(
+      "get_order",
+      { inputSchema: { id: z.string() } },
+      async ({ id }) => ({ content: [{ type: "text", text: await order(id) }] }),
+    );
+  },
+  { experimental_intent: true },
+);
+```
+
+Clients see `get_order` with `id` and `intent`, both required. The handler
+removes `intent` before the tool validates its arguments, so the tool gets
+`{ id }` as before, and a schema that rejects unknown arguments still passes.
+A call that leaves `intent` out is accepted.
+
+Some tools are left as they are: a tool that has its own `intent` argument,
+a tool that takes keys of any name (a record, for example), where `intent`
+could be one of its own, and a tool whose input schema is not one plain
+object (a union, for example). A tool you change later with `tool.update()`
+keeps the argument.
+
+What the agent writes is recorded on the span of the call as
+`vercel.mcp.intent`, cut to 512 characters, with emails and common
+credentials replaced by `[redacted]`. Nothing is recorded when the agent
+leaves it out, or when the tool's own schema rejects the call. Other personal
+data in an intent, such as a phone number, reaches the span as written, and
+anyone who can call your server can write one, so treat it as untrusted text.
+
+The option is off by default: it changes the schema of every tool, which costs
+each client a few tokens per tool, and it records text an agent wrote about
+the user's task. It adds no argument when no spans are written (`telemetry:
+false`, or no tracer provider), and none to the
+[feedback tool](#feedback-from-agents), which asks for the task itself.
 
 ## MCP Events
 

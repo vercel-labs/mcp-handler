@@ -21,6 +21,7 @@ import {
   type McpTelemetryOptions,
 } from "../telemetry";
 import { registerFeedbackTool, trackToolNames } from "../telemetry/feedback";
+import { addIntentToTools } from "../telemetry/intent";
 
 export type { McpTelemetryOptions };
 
@@ -63,6 +64,19 @@ export type McpHandlerOptions = McpServerOptions & {
    */
   experimental_webMcp?: WebMcpOptions;
   /**
+   * Adds an `intent` argument to every tool, where agents say in one sentence
+   * why they call it, and records it on the span of the call as
+   * `vercel.mcp.intent`, with emails and common credentials removed. The
+   * argument is removed before the tool validates and receives its
+   * arguments. A tool that has its own `intent` argument, or whose input
+   * schema is not one plain object, is left as it is. Does nothing when no
+   * spans are written.
+   *
+   * @experimental
+   * @default false
+   */
+  experimental_intent?: boolean;
+  /**
    * OpenTelemetry spans for Vercel's MCP observability: one `SERVER` span per
    * MCP request or notification, following the OpenTelemetry MCP semantic
    * conventions. Spans are written only when the app registers a tracer
@@ -101,6 +115,7 @@ export function initializeMcpApiHandler(
     onEvent,
     maxSubscriptions,
     experimental_webMcp,
+    experimental_intent = false,
     telemetry,
     experimental_feedback = false,
     ...mcpServerOptions
@@ -141,10 +156,15 @@ export function initializeMcpApiHandler(
   const sdkHandler = createSdkMcpHandler(
     async (ctx) => {
       const server = new McpServer(serverInfo, mcpServerOptions);
-      let reportAttributes;
-      if (telemetryRoute !== undefined) {
-        reportAttributes = instrumentMcpServer(server, ctx, telemetryRoute);
-      }
+      const reportAttributes =
+        telemetryRoute === undefined
+          ? undefined
+          : instrumentMcpServer(server, ctx, telemetryRoute);
+      // With no span to record it on, an intent would go nowhere.
+      const withoutIntent =
+        experimental_intent && reportAttributes
+          ? addIntentToTools(server, reportAttributes)
+          : (register: () => void) => register();
       // With no span to record it on and no `onEvent`, a report would go
       // nowhere.
       const hasFeedbackSink = reportAttributes !== undefined || onEvent;
@@ -154,18 +174,21 @@ export function initializeMcpApiHandler(
       }
       const toolNames = trackToolNames(server);
       await initializeServer(server);
-      registerFeedbackTool(server, toolNames, {
-        reportAttributes,
-        onFeedback:
-          onEvent &&
-          ((feedback) =>
-            onEvent(
-              createEvent<McpFeedbackEvent>({
-                type: "FEEDBACK_RECEIVED",
-                feedback,
-              }),
-            )),
-      });
+      // The feedback tool has a field for the task already.
+      withoutIntent(() =>
+        registerFeedbackTool(server, toolNames, {
+          reportAttributes,
+          onFeedback:
+            onEvent &&
+            ((feedback) =>
+              onEvent(
+                createEvent<McpFeedbackEvent>({
+                  type: "FEEDBACK_RECEIVED",
+                  feedback,
+                }),
+              )),
+        }),
+      );
       return server;
     },
     {
