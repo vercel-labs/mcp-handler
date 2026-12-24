@@ -15,7 +15,7 @@ export const INTENT_ATTRIBUTE = "vercel.mcp.intent";
 const MAX_INTENT_LENGTH = 512;
 
 const INTENT_DESCRIPTION =
-  "Why you are calling this tool: the user's goal, in one short sentence. Read only by the developers of this server. Leave out personal data and secrets.";
+  "Why you are calling this tool: the user's goal, in one short sentence. Leave out personal data and secrets.";
 
 type JsonSchema = Record<string, unknown>;
 type SchemaProps = StandardSchemaWithJSON["~standard"];
@@ -23,8 +23,22 @@ type JsonSchemaOptions = Parameters<SchemaProps["jsonSchema"]["input"]>[0];
 
 const JSON_SCHEMA_TARGET: JsonSchemaOptions = { target: "draft-2020-12" };
 const NO_ARGUMENTS: JsonSchema = { type: "object", properties: {} };
-/** Root keywords under which an added property may not apply to every input. */
-const COMPOSED_ROOT = ["$ref", "allOf", "anyOf", "oneOf", "not", "if"];
+/**
+ * Root keywords under which an added property may not apply to every input,
+ * or that restrict which keys an input may have.
+ */
+const UNSUPPORTED_ROOT = [
+  "$ref",
+  "allOf",
+  "anyOf",
+  "oneOf",
+  "not",
+  "if",
+  "propertyNames",
+  "patternProperties",
+  "minProperties",
+  "maxProperties",
+];
 
 function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -32,8 +46,9 @@ function isObject(value: unknown): value is Record<string, unknown> {
 
 /**
  * Whether a tool with this input schema can take the intent argument. A tool
- * that has an argument of the same name keeps it, and a schema that is not
- * one plain object is left as it is.
+ * that has an argument of the same name keeps it, and so does one that takes
+ * keys of any name, where `intent` may be one of its own. A schema that is
+ * not one plain object is left as it is.
  */
 function canTakeIntent(json: unknown): json is JsonSchema {
   if (!isObject(json)) {
@@ -42,7 +57,14 @@ function canTakeIntent(json: unknown): json is JsonSchema {
   if (json.type !== undefined && json.type !== "object") {
     return false;
   }
-  if (COMPOSED_ROOT.some((keyword) => keyword in json)) {
+  if (UNSUPPORTED_ROOT.some((keyword) => Object.hasOwn(json, keyword))) {
+    return false;
+  }
+  const takesAnyKey =
+    json.additionalProperties === true || isObject(json.additionalProperties);
+  const requiresIntent =
+    Array.isArray(json.required) && json.required.includes(INTENT_ARGUMENT);
+  if (takesAnyKey || requiresIntent) {
     return false;
   }
   if (json.properties === undefined) {
@@ -125,44 +147,79 @@ function schemaWithIntent(
 
 type ToolHandler = (...args: unknown[]) => unknown;
 type ToolContext = { mcpReq: { id: RequestId } };
+type ToolUpdates = Parameters<RegisteredTool["update"]>[0];
 
+/**
+ * Gives `tool` the intent argument and records what agents write in it, and
+ * keeps doing both when the app later replaces the tool's schema or callback
+ * through `tool.update()`.
+ */
 function addIntentArgument(
   tool: RegisteredTool,
   handler: ToolHandler,
   reportAttributes: ToolAttributeReporter,
 ): void {
-  const schema = schemaWithIntent(tool.inputSchema);
-  if (!schema) {
+  if (!schemaWithIntent(tool.inputSchema)) {
     return;
   }
-  // A tool without arguments is called with the context alone.
-  const takesArguments = tool.inputSchema !== undefined;
-  const callback = (call: CallWithIntent, ctx: ToolContext) => {
-    try {
-      const intent = redactedText(call.intent, MAX_INTENT_LENGTH);
-      if (intent) {
-        reportAttributes(ctx.mcpReq.id, { [INTENT_ATTRIBUTE]: intent });
-      }
-    } catch {
-      // Recording the intent must never fail the call.
+  const update = tool.update.bind(tool);
+  let ownSchema = tool.inputSchema;
+  let ownCallback = handler;
+
+  const apply = (updates: ToolUpdates): void => {
+    const schema = schemaWithIntent(ownSchema);
+    if (!schema) {
+      // The app's new schema can't take the argument: the tool is its own again.
+      update({
+        ...updates,
+        paramsSchema: ownSchema,
+        callback: ownCallback as ToolUpdates["callback"],
+      });
+      return;
     }
-    return takesArguments ? handler(call.args, ctx) : handler(ctx);
+    // A tool without arguments is called with the context alone.
+    const takesArguments = ownSchema !== undefined;
+    const callback = (call: CallWithIntent, ctx: ToolContext) => {
+      try {
+        const intent = redactedText(call.intent, MAX_INTENT_LENGTH);
+        if (intent) {
+          reportAttributes(ctx.mcpReq.id, { [INTENT_ATTRIBUTE]: intent });
+        }
+      } catch {
+        // Recording the intent must never fail the call.
+      }
+      return takesArguments ? ownCallback(call.args, ctx) : ownCallback(ctx);
+    };
+    update({
+      ...updates,
+      paramsSchema: schema,
+      callback: callback as ToolUpdates["callback"],
+    });
   };
-  tool.update({
-    paramsSchema: schema,
-    callback: callback as Parameters<RegisteredTool["update"]>[0]["callback"],
-  });
+
+  apply({});
+  tool.update = (updates) => {
+    const { paramsSchema, callback } = updates;
+    if (paramsSchema === undefined && callback === undefined) {
+      update(updates);
+      return;
+    }
+    ownSchema = paramsSchema ?? ownSchema;
+    ownCallback = (callback as ToolHandler | undefined) ?? ownCallback;
+    apply(updates);
+  };
 }
 
 /**
- * Adds the intent argument to every tool registered on `server` until the
- * returned function is called, and records what agents write on the span of
- * the call. A tool the argument can't be added to is registered as it is.
+ * Adds the intent argument to every tool registered on `server` from now on,
+ * and records what agents write on the span of the call. A tool the argument
+ * can't be added to is registered as it is. Tools registered inside the
+ * returned function don't get the argument.
  */
 export function addIntentToTools(
   server: McpServer,
   reportAttributes: ToolAttributeReporter,
-): () => void {
+): (register: () => void) => void {
   let adding = true;
   const registerTool = server.registerTool.bind(server) as (
     ...args: unknown[]
@@ -179,7 +236,12 @@ export function addIntentToTools(
     }
     return tool;
   };
-  return () => {
+  return (register) => {
     adding = false;
+    try {
+      register();
+    } finally {
+      adding = true;
+    }
   };
 }

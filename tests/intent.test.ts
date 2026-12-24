@@ -4,7 +4,7 @@ import {
   Client,
   StreamableHTTPClientTransport,
 } from "@modelcontextprotocol/client";
-import type { McpServer } from "@modelcontextprotocol/server";
+import { fromJsonSchema, type McpServer } from "@modelcontextprotocol/server";
 import type { InMemorySpanExporter } from "@opentelemetry/sdk-trace-base";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { z } from "zod";
@@ -334,6 +334,113 @@ describe("experimental_intent", () => {
 
     expect(result.isError).toBeUndefined();
     expect(received.list_orders).toEqual({ hasContext: true });
+  });
+
+  it.each([
+    [
+      "takes keys of any name",
+      z.record(z.string(), z.string()),
+      { intent: "buy", other: "x" },
+    ],
+    [
+      "takes only some key names",
+      z.record(z.enum(["a", "b"]), z.number()),
+      { a: 1, b: 2 },
+    ],
+    [
+      "requires an intent of its own",
+      fromJsonSchema({
+        type: "object",
+        required: ["intent"],
+        additionalProperties: { type: "string" },
+      }),
+      { intent: "buy" },
+    ],
+  ])("leaves a tool that %s as it is", async (_case, inputSchema, args) => {
+    let received: unknown;
+    const handler = createMcpHandler(
+      (server: McpServer) => {
+        server.registerTool("open", { inputSchema }, async (input) => {
+          received = input;
+          return text("done");
+        });
+      },
+      { experimental_intent: true },
+    );
+
+    const schemas = await listedSchemas(handler);
+    const result = await call(handler, "open", args);
+
+    expect(schemas.open?.properties ?? {}).not.toHaveProperty("intent");
+    expect(result.isError).toBeUndefined();
+    expect(received).toEqual(args);
+  });
+
+  it("passes on what the tool's own schema turns the arguments into", async () => {
+    let received: unknown;
+    const handler = createMcpHandler(
+      (server: McpServer) => {
+        server.registerTool(
+          "find",
+          {
+            inputSchema: z.object({
+              id: z.string().transform((id) => Number(id)),
+              limit: z.number().default(10),
+            }),
+          },
+          async (input) => {
+            received = input;
+            return text("done");
+          },
+        );
+      },
+      { experimental_intent: true },
+    );
+
+    await call(handler, "find", { id: "42", intent: "Find the order" });
+
+    expect(received).toEqual({ id: 42, limit: 10 });
+  });
+
+  it("keeps the argument when the app replaces a tool's callback or schema", async () => {
+    const received: Record<string, unknown> = {};
+    const handler = createMcpHandler(
+      (server: McpServer) => {
+        server
+          .registerTool("plain", {}, async () => text("old"))
+          .update({
+            callback: async (ctx) => {
+              received.plain = typeof ctx?.mcpReq;
+              return text("new");
+            },
+          });
+        server
+          .registerTool(
+            "typed",
+            { inputSchema: { id: z.string() } },
+            async () => text("old"),
+          )
+          .update({
+            paramsSchema: z.object({ id: z.string(), n: z.number() }),
+            callback: async (input) => {
+              received.typed = input;
+              return text("new");
+            },
+          });
+      },
+      { experimental_intent: true },
+    );
+
+    const schemas = await listedSchemas(handler);
+    await call(handler, "plain", { intent: "Try the tool" });
+    await call(handler, "typed", { id: "1", n: 2, intent: "Try the tool" });
+
+    expect(schemas.plain?.required).toEqual(["intent"]);
+    expect(schemas.typed?.required).toEqual(["id", "n", "intent"]);
+    expect(received).toEqual({ plain: "object", typed: { id: "1", n: 2 } });
+    expect(
+      exporter.getFinishedSpans().map((span) => span.attributes[INTENT]),
+    ).toEqual([undefined, "Try the tool", "Try the tool"]);
   });
 
   it.each([

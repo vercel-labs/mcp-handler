@@ -156,15 +156,15 @@ export function initializeMcpApiHandler(
   const sdkHandler = createSdkMcpHandler(
     async (ctx) => {
       const server = new McpServer(serverInfo, mcpServerOptions);
-      let reportAttributes;
-      if (telemetryRoute !== undefined) {
-        reportAttributes = instrumentMcpServer(server, ctx, telemetryRoute);
-      }
+      const reportAttributes =
+        telemetryRoute === undefined
+          ? undefined
+          : instrumentMcpServer(server, ctx, telemetryRoute);
       // With no span to record it on, an intent would go nowhere.
-      const stopAddingIntent =
+      const withoutIntent =
         experimental_intent && reportAttributes
           ? addIntentToTools(server, reportAttributes)
-          : undefined;
+          : (register: () => void) => register();
       // With no span to record it on and no `onEvent`, a report would go
       // nowhere.
       const hasFeedbackSink = reportAttributes !== undefined || onEvent;
@@ -175,19 +175,20 @@ export function initializeMcpApiHandler(
       const toolNames = trackToolNames(server);
       await initializeServer(server);
       // The feedback tool has a field for the task already.
-      stopAddingIntent?.();
-      registerFeedbackTool(server, toolNames, {
-        reportAttributes,
-        onFeedback:
-          onEvent &&
-          ((feedback) =>
-            onEvent(
-              createEvent<McpFeedbackEvent>({
-                type: "FEEDBACK_RECEIVED",
-                feedback,
-              }),
-            )),
-      });
+      withoutIntent(() =>
+        registerFeedbackTool(server, toolNames, {
+          reportAttributes,
+          onFeedback:
+            onEvent &&
+            ((feedback) =>
+              onEvent(
+                createEvent<McpFeedbackEvent>({
+                  type: "FEEDBACK_RECEIVED",
+                  feedback,
+                }),
+              )),
+        }),
+      );
       return server;
     },
     {

@@ -265,14 +265,18 @@ removes `intent` before the tool validates its arguments, so the tool gets
 `{ id }` as before, and a schema that rejects unknown arguments still passes.
 A call that leaves `intent` out is accepted.
 
-Two kinds of tools are left as they are: a tool that has its own `intent`
-argument, and a tool whose input schema is not one plain object (a union, for
-example).
+Some tools are left as they are: a tool that has its own `intent` argument,
+a tool that takes keys of any name (a record, for example), where `intent`
+could be one of its own, and a tool whose input schema is not one plain
+object (a union, for example). A tool you change later with `tool.update()`
+keeps the argument.
 
 What the agent writes is recorded on the span of the call as
 `vercel.mcp.intent`, cut to 512 characters, with emails and common
 credentials replaced by `[redacted]`. Nothing is recorded when the agent
-leaves it out, or when the tool's own schema rejects the call.
+leaves it out, or when the tool's own schema rejects the call. Other personal
+data in an intent, such as a phone number, reaches the span as written, and
+anyone who can call your server can write one, so treat it as untrusted text.
 
 The option is off by default: it changes the schema of every tool, which costs
 each client a few tokens per tool, and it records text an agent wrote about
