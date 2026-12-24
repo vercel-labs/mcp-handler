@@ -3,6 +3,7 @@ import { SpanKind } from "@opentelemetry/api";
 import type { InMemorySpanExporter } from "@opentelemetry/sdk-trace-base";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createMcpHandler, type McpHandlerOptions } from "../src/index";
+import type { McpEvent, McpFeedbackEvent } from "../src/lib/log-helper";
 import { registerTestTracing } from "./tracing";
 
 let exporter: InMemorySpanExporter;
@@ -96,6 +97,9 @@ describe("experimental_feedback", () => {
       "impact",
       "tool",
       "model",
+      "task",
+      "expected",
+      "actual",
     ]);
   });
 
@@ -192,7 +196,7 @@ describe("experimental_feedback", () => {
     expect(result.result?.content?.[0]?.text).toBe("mine");
   });
 
-  it("adds no feedback tool when telemetry is off", async () => {
+  it("adds no feedback tool when telemetry is off and there is no onEvent", async () => {
     const handler = handlerWith({
       experimental_feedback: true,
       telemetry: false,
@@ -206,5 +210,259 @@ describe("experimental_feedback", () => {
     const handler = handlerWith({ experimental_feedback: true });
 
     expect(await toolNames(handler)).toEqual(["search"]);
+  });
+});
+
+/** A handler that collects the feedback events `onEvent` receives. */
+function handlerCollectingFeedback(options: McpHandlerOptions = {}) {
+  const events: McpFeedbackEvent[] = [];
+  const handler = handlerWith({
+    experimental_feedback: true,
+    onEvent: (event: McpEvent) => {
+      if (event.type === "FEEDBACK_RECEIVED") {
+        events.push(event);
+      }
+    },
+    ...options,
+  });
+  return { handler, events };
+}
+
+describe("experimental_feedback with onEvent", () => {
+  it("hands the report to onEvent with its text", async () => {
+    const { handler, events } = handlerCollectingFeedback();
+
+    await sendFeedback(handler, {
+      type: "feature",
+      impact: "worked_around",
+      tool: "search",
+      model: "claude-opus-5-6",
+      task: "Find the refund policy",
+      expected: "A way to search by section",
+      actual: "search returned only page titles",
+    });
+
+    expect(events).toHaveLength(1);
+    expect(events[0].timestamp).toEqual(expect.any(Number));
+    expect(events[0].feedback).toEqual({
+      type: "feature",
+      impact: "worked_around",
+      tool: "search",
+      model: "claude-opus-5-6",
+      task: "Find the refund policy",
+      expected: "A way to search by section",
+      actual: "search returned only page titles",
+    });
+  });
+
+  it("keeps the text off the span", async () => {
+    const { handler } = handlerCollectingFeedback();
+
+    await sendFeedback(handler, {
+      type: "bug",
+      task: "Find the refund policy",
+      actual: "search timed out",
+    });
+
+    expect(feedbackAttributes()).toEqual({ "vercel.mcp.feedback.type": "bug" });
+    const [span] = exporter.getFinishedSpans();
+    expect(JSON.stringify(span.attributes)).not.toContain("refund");
+    expect(JSON.stringify(span.attributes)).not.toContain("timed out");
+  });
+
+  it("removes emails and credentials from the text", async () => {
+    const { handler, events } = handlerCollectingFeedback();
+
+    await sendFeedback(handler, {
+      task: "Look up the order of jane.doe@example.co.uk",
+      expected: "Bearer abcdefghijklmnopqrstuvwxyz012345 to be accepted",
+      actual:
+        "401 with sk-proj_abcdefghijklmnop1234 and ghp_abcdefghijklmnopqrstuvwxyz0123456789 and AKIAABCDEFGHIJKLMNOP and eyJhbGciOiJI.eyJzdWIiOiIxMjM0.SflKxwRJSMeKKF2QT4",
+    });
+
+    expect(events[0].feedback).toEqual({
+      task: "Look up the order of [redacted]",
+      expected: "[redacted] to be accepted",
+      actual:
+        "401 with [redacted] and [redacted] and [redacted] and [redacted]",
+    });
+  });
+
+  it("removes credentials that follow a name, a scheme or another word", async () => {
+    const { handler, events } = handlerCollectingFeedback();
+
+    await sendFeedback(handler, {
+      task: "Connect to postgres://admin:hunter2secret@localhost:5432/shop",
+      expected: "Authorization: Basic dXNlcjpwYXNzd29yZDEyMzQ= to work",
+      actual:
+        'password=correct-horse-battery and "api_key": "abcdef0123456789" and id_ghp_abcdefghijklmnopqrstuvwxyz0123456789',
+    });
+
+    expect(events[0].feedback).toEqual({
+      task: "Connect to postgres://[redacted]@localhost:5432/shop",
+      expected: "Authorization: [redacted] to work",
+      actual: '[redacted] and "[redacted]" and id_[redacted]',
+    });
+  });
+
+  it("removes control characters and keeps line breaks", async () => {
+    const { handler, events } = handlerCollectingFeedback();
+
+    await sendFeedback(handler, {
+      actual: "first line\nsecond\u0000 line \u001b[31mred\u0007",
+    });
+
+    expect(events[0].feedback.actual).toBe("first line\nsecond line [31mred");
+  });
+
+  it("redacts the same way inside a long run of one character", async () => {
+    const { handler, events } = handlerCollectingFeedback();
+    const run = "a".repeat(1500);
+
+    await sendFeedback(handler, {
+      task: `${run} jane@example.com`,
+      actual: `${run}@example.com`,
+    });
+
+    expect(events[0].feedback).toEqual({
+      task: `${run} [redacted]`,
+      actual: "[redacted]",
+    });
+  });
+
+  it("cuts long text and leaves out empty or non-text fields", async () => {
+    const { handler, events } = handlerCollectingFeedback();
+
+    await sendFeedback(handler, {
+      task: "word ".repeat(1000),
+      expected: "   ",
+      actual: { nested: "object" },
+      note: "not a field of the tool",
+    });
+
+    expect(events[0].feedback).toEqual({ task: "word ".repeat(400).trim() });
+  });
+
+  it("removes a credential that crosses the length limit whole", async () => {
+    const { handler, events } = handlerCollectingFeedback();
+    const padding = "x".repeat(1990);
+
+    await sendFeedback(handler, {
+      actual: `${padding} ghp_abcdefghijklmnopqrstuvwxyz0123456789`,
+    });
+
+    const actual = events[0].feedback.actual ?? "";
+    expect(actual).toHaveLength(2000);
+    expect(actual).not.toContain("ghp_");
+    expect(actual.startsWith(`${padding} [redact`)).toBe(true);
+  });
+
+  it("drops a credential that the read limit cuts in half", async () => {
+    const { handler, events } = handlerCollectingFeedback();
+    const padding = "x".repeat(1900);
+    const token = `eyJhbGciOiJIUzI1NiJ9.${"a".repeat(700)}.signature0123456789`;
+
+    await sendFeedback(handler, { actual: `${padding} ${token}` });
+
+    expect(events[0].feedback.actual).toBe(padding);
+  });
+
+  it("drops a credential pulled into reach by an earlier removal", async () => {
+    const { handler, events } = handlerCollectingFeedback();
+    const filler = "y ".repeat(900);
+
+    await sendFeedback(handler, {
+      actual: `Bearer ${"a".repeat(700)} ${filler}ghp_abcdefghijklmnopqrstuvwxyz0123456789`,
+    });
+
+    const actual = events[0].feedback.actual ?? "";
+    expect(actual.startsWith("[redacted] y y")).toBe(true);
+    expect(actual).not.toContain("ghp_");
+  });
+
+  it("leaves out a model that looks like a credential", async () => {
+    const { handler, events } = handlerCollectingFeedback();
+
+    await sendFeedback(handler, {
+      type: "bug",
+      model: "sk-abcdefghijklmnopqrstuvwx",
+    });
+
+    expect(events[0].feedback).toEqual({ type: "bug" });
+    expect(feedbackAttributes()).toEqual({ "vercel.mcp.feedback.type": "bug" });
+  });
+
+  it("leaves out a tool the server does not have", async () => {
+    const { handler, events } = handlerCollectingFeedback();
+
+    await sendFeedback(handler, { tool: "export_csv", type: "feature" });
+
+    expect(events[0].feedback).toEqual({ type: "feature" });
+  });
+
+  it("answers the agent when onEvent throws", async () => {
+    const handler = handlerWith({
+      experimental_feedback: true,
+      onEvent: (event: McpEvent) => {
+        if (event.type === "FEEDBACK_RECEIVED") {
+          throw new Error("the app's callback broke");
+        }
+      },
+    });
+
+    const answer = await sendFeedback(handler, { type: "bug" });
+
+    expect(answer.result?.isError).toBeFalsy();
+    expect(answer.result?.content?.[0].text).toBe("Feedback recorded.");
+    expect(feedbackAttributes()).toEqual({ "vercel.mcp.feedback.type": "bug" });
+  });
+
+  it("answers the agent when an async onEvent rejects", async () => {
+    const handler = handlerWith({
+      experimental_feedback: true,
+      onEvent: async (event: McpEvent) => {
+        if (event.type === "FEEDBACK_RECEIVED") {
+          throw new Error("the app's callback broke");
+        }
+      },
+    });
+
+    const answer = await sendFeedback(handler, { type: "bug" });
+
+    expect(answer.result?.content?.[0].text).toBe("Feedback recorded.");
+  });
+
+  it("adds the tool with telemetry off, and hands over the report", async () => {
+    const { handler, events } = handlerCollectingFeedback({ telemetry: false });
+
+    expect(await toolNames(handler)).toEqual(["search", "send_feedback"]);
+    const answer = await sendFeedback(handler, { type: "friction" });
+
+    expect(answer.result?.isError).toBeFalsy();
+    expect(events.map((event) => event.feedback)).toEqual([
+      { type: "friction" },
+    ]);
+    expect(exporter.getFinishedSpans()).toHaveLength(0);
+  });
+
+  it("sends no feedback event for the server's own send_feedback tool", async () => {
+    const events: McpEvent[] = [];
+    const handler = handlerWith(
+      {
+        experimental_feedback: true,
+        onEvent: (event: McpEvent) => events.push(event),
+      },
+      (server) => {
+        server.registerTool("send_feedback", {}, async () => ({
+          content: [{ type: "text" as const, text: "the server's own" }],
+        }));
+      },
+    );
+
+    await sendFeedback(handler, { type: "bug" });
+
+    expect(events.map((event) => event.type)).not.toContain(
+      "FEEDBACK_RECEIVED",
+    );
   });
 });

@@ -203,11 +203,38 @@ short model name. Anything else an agent sends is left out, and the call still
 succeeds, so a report never costs the agent a retry. The model is the agent's
 own claim and is not verified.
 
-The tool is added only when spans are written. With `telemetry: false`, or
-without a tracer provider, a report would go nowhere, so clients don't see the
-tool. If your server already registers a tool named `send_feedback`, yours is
-kept and `mcp-handler` adds none. A report made in a request your sampling
-rule drops is not recorded.
+An agent can also say what it was doing, in three text fields: `task`,
+`expected` and `actual`. Text is never written to a span. To read it, handle
+the `FEEDBACK_RECEIVED` event in `onEvent`, and keep it wherever you like:
+
+```ts
+createMcpHandler(initialize, {
+  experimental_feedback: true,
+  onEvent: (event) => {
+    if (event.type === "FEEDBACK_RECEIVED") {
+      console.log(event.feedback);
+      // { type: "bug", impact: "blocked", tool: "search_docs",
+      //   task: "Find the refund policy", actual: "search_docs timed out" }
+    }
+  },
+});
+```
+
+`event.feedback` has the four fields above and the three text fields, each
+only when the agent sent it. Each text field is cut to 2,000 characters, and
+email addresses and common credentials (bearer and basic tokens, JWTs, API
+keys with a known prefix, the password in a URL, and values after
+`password`, `secret`, `token` or `api_key`) are replaced with `[redacted]`.
+Control characters are removed. That catches common shapes, not everything:
+phone numbers, card numbers and keys with no known shape pass through, so
+treat the text as something a user's data can be in. The `REQUEST_RECEIVED` event still carries the request as the client sent
+it, as it does for every tool. An `onEvent` that throws or rejects does not
+fail the agent's call.
+
+The tool is added only when a report has somewhere to go: spans are written,
+or `onEvent` is set. If your server already registers a tool named
+`send_feedback`, yours is kept and `mcp-handler` adds none. A report made in a
+request your sampling rule drops gets no span, and still reaches `onEvent`.
 
 Vercel counts `send_feedback` calls with your other tool calls. To leave them
 out of a view, filter on `gen_ai.tool.name`.
