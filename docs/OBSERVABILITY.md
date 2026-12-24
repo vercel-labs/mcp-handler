@@ -172,6 +172,40 @@ result, so it can never mark a successful call as failed, and every outcome
 except `request_error` sets the span status to `ERROR`. It does nothing when
 telemetry is off or no tracer provider is registered.
 
+## Asking agents why they call a tool
+
+A tool call says what an agent did, not what it was trying to do. With
+`experimental_intent`, every tool gets one more argument, `intent`, where the
+agent writes the user's goal in one sentence:
+
+```ts
+const handler = createMcpHandler(
+  (server) => {
+    server.registerTool(
+      "get_order",
+      { inputSchema: { id: z.string() } },
+      async ({ id }) => ({ content: [{ type: "text", text: await order(id) }] }),
+    );
+  },
+  { experimental_intent: true },
+);
+```
+
+Clients see `get_order` with `id` and `intent`, both required. The handler
+removes `intent` before the tool validates its arguments, so the tool gets
+`{ id }` as before, and a schema that rejects unknown arguments still passes.
+A call that leaves `intent` out is accepted.
+
+Some tools are left as they are: a tool that has its own `intent` argument,
+a tool that takes keys of any name (a record, for example), where `intent`
+could be one of its own, and a tool whose input schema is not one plain
+object (a union, for example). A tool you change later with `tool.update()`
+keeps the argument.
+
+The option is off by default: it changes the schema of every tool, which costs
+each client a few tokens per tool. For now the handler only asks for the
+intent and removes it. It is not written to the span or to `onEvent` yet.
+
 ## MCP Events
 
 With [MCP Events](MCP_EVENTS.md), `events/list`, `events/subscribe` and
