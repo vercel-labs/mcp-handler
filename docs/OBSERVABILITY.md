@@ -223,10 +223,12 @@ createMcpHandler(initialize, {
 
 `event.feedback` has the four fields above and the three text fields, each
 only when the agent sent it. Each text field is cut to 2,000 characters, and
-email addresses and common credentials (bearer tokens, JWTs, and API keys
-with a known prefix) are replaced with `[redacted]`. That catches common
-shapes, not everything, so treat the text as something a user's data can be
-in. The `REQUEST_RECEIVED` event still carries the request as the client sent
+email addresses and common credentials (bearer and basic tokens, JWTs, API
+keys with a known prefix, the password in a URL, and values after
+`password`, `secret`, `token` or `api_key`) are replaced with `[redacted]`.
+Control characters are removed. That catches common shapes, not everything:
+phone numbers, card numbers and keys with no known shape pass through, so
+treat the text as something a user's data can be in. The `REQUEST_RECEIVED` event still carries the request as the client sent
 it, as it does for every tool. An `onEvent` that throws or rejects does not
 fail the agent's call.
 

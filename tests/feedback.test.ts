@@ -288,6 +288,48 @@ describe("experimental_feedback with onEvent", () => {
     });
   });
 
+  it("removes credentials that follow a name, a scheme or another word", async () => {
+    const { handler, events } = handlerCollectingFeedback();
+
+    await sendFeedback(handler, {
+      task: "Connect to postgres://admin:hunter2secret@localhost:5432/shop",
+      expected: "Authorization: Basic dXNlcjpwYXNzd29yZDEyMzQ= to work",
+      actual:
+        'password=correct-horse-battery and "api_key": "abcdef0123456789" and id_ghp_abcdefghijklmnopqrstuvwxyz0123456789',
+    });
+
+    expect(events[0].feedback).toEqual({
+      task: "Connect to postgres://[redacted]@localhost:5432/shop",
+      expected: "Authorization: [redacted] to work",
+      actual: '[redacted] and "[redacted]" and id_[redacted]',
+    });
+  });
+
+  it("removes control characters and keeps line breaks", async () => {
+    const { handler, events } = handlerCollectingFeedback();
+
+    await sendFeedback(handler, {
+      actual: "first line\nsecond\u0000 line \u001b[31mred\u0007",
+    });
+
+    expect(events[0].feedback.actual).toBe("first line\nsecond line [31mred");
+  });
+
+  it("redacts the same way inside a long run of one character", async () => {
+    const { handler, events } = handlerCollectingFeedback();
+    const run = "a".repeat(1500);
+
+    await sendFeedback(handler, {
+      task: `${run} jane@example.com`,
+      actual: `${run}@example.com`,
+    });
+
+    expect(events[0].feedback).toEqual({
+      task: `${run} [redacted]`,
+      actual: "[redacted]",
+    });
+  });
+
   it("cuts long text and leaves out empty or non-text fields", async () => {
     const { handler, events } = handlerCollectingFeedback();
 
