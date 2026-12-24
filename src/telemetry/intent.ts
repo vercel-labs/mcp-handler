@@ -8,7 +8,7 @@ import type {
 export const INTENT_ARGUMENT = "intent";
 
 const INTENT_DESCRIPTION =
-  "Why you are calling this tool: the user's goal, in one short sentence. Read only by the developers of this server. Leave out personal data and secrets.";
+  "Why you are calling this tool: the user's goal, in one short sentence. Leave out personal data and secrets.";
 
 type JsonSchema = Record<string, unknown>;
 type SchemaProps = StandardSchemaWithJSON["~standard"];
@@ -16,8 +16,22 @@ type JsonSchemaOptions = Parameters<SchemaProps["jsonSchema"]["input"]>[0];
 
 const JSON_SCHEMA_TARGET: JsonSchemaOptions = { target: "draft-2020-12" };
 const NO_ARGUMENTS: JsonSchema = { type: "object", properties: {} };
-/** Root keywords under which an added property may not apply to every input. */
-const COMPOSED_ROOT = ["$ref", "allOf", "anyOf", "oneOf", "not", "if"];
+/**
+ * Root keywords under which an added property may not apply to every input,
+ * or that restrict which keys an input may have.
+ */
+const UNSUPPORTED_ROOT = [
+  "$ref",
+  "allOf",
+  "anyOf",
+  "oneOf",
+  "not",
+  "if",
+  "propertyNames",
+  "patternProperties",
+  "minProperties",
+  "maxProperties",
+];
 
 function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -25,8 +39,9 @@ function isObject(value: unknown): value is Record<string, unknown> {
 
 /**
  * Whether a tool with this input schema can take the intent argument. A tool
- * that has an argument of the same name keeps it, and a schema that is not
- * one plain object is left as it is.
+ * that has an argument of the same name keeps it, and so does one that takes
+ * keys of any name, where `intent` may be one of its own. A schema that is
+ * not one plain object is left as it is.
  */
 function canTakeIntent(json: unknown): json is JsonSchema {
   if (!isObject(json)) {
@@ -35,7 +50,14 @@ function canTakeIntent(json: unknown): json is JsonSchema {
   if (json.type !== undefined && json.type !== "object") {
     return false;
   }
-  if (COMPOSED_ROOT.some((keyword) => keyword in json)) {
+  if (UNSUPPORTED_ROOT.some((keyword) => Object.hasOwn(json, keyword))) {
+    return false;
+  }
+  const takesAnyKey =
+    json.additionalProperties === true || isObject(json.additionalProperties);
+  const requiresIntent =
+    Array.isArray(json.required) && json.required.includes(INTENT_ARGUMENT);
+  if (takesAnyKey || requiresIntent) {
     return false;
   }
   if (json.properties === undefined) {
@@ -106,26 +128,54 @@ function schemaWithIntent(
 }
 
 type ToolHandler = (...args: unknown[]) => unknown;
+type ToolUpdates = Parameters<RegisteredTool["update"]>[0];
 
-function addIntentArgument(tool: RegisteredTool, handler: unknown): void {
-  const schema = schemaWithIntent(tool.inputSchema);
-  if (!schema) {
+/**
+ * Gives `tool` the intent argument, and keeps it when the app later replaces
+ * the tool's schema or callback through `tool.update()`.
+ */
+function addIntentArgument(tool: RegisteredTool, handler: ToolHandler): void {
+  if (!schemaWithIntent(tool.inputSchema)) {
     return;
   }
-  if (tool.inputSchema) {
-    tool.update({ paramsSchema: schema });
-    return;
-  }
-  // A tool without arguments is called with the context alone. It has a
-  // schema from here on, so the SDK would pass it the arguments first.
-  const withoutArguments = handler as ToolHandler;
-  tool.update({
-    paramsSchema: schema,
-    callback: ((_args: unknown, ctx: unknown) =>
-      withoutArguments(ctx)) as Parameters<
-      RegisteredTool["update"]
-    >[0]["callback"],
-  });
+  const update = tool.update.bind(tool);
+  let ownSchema = tool.inputSchema;
+  let ownCallback = handler;
+
+  const apply = (updates: ToolUpdates): void => {
+    const schema = schemaWithIntent(ownSchema);
+    if (!schema) {
+      // The app's new schema can't take the argument: the tool is its own again.
+      update({
+        ...updates,
+        paramsSchema: ownSchema,
+        callback: ownCallback as ToolUpdates["callback"],
+      });
+      return;
+    }
+    // A tool without arguments is called with the context alone. It has a
+    // schema from here on, so the SDK passes it the arguments first.
+    const takesArguments = ownSchema !== undefined;
+    const callback = (args: unknown, ctx: unknown) =>
+      takesArguments ? ownCallback(args, ctx) : ownCallback(ctx);
+    update({
+      ...updates,
+      paramsSchema: schema,
+      callback: callback as ToolUpdates["callback"],
+    });
+  };
+
+  apply({});
+  tool.update = (updates) => {
+    const { paramsSchema, callback } = updates;
+    if (paramsSchema === undefined && callback === undefined) {
+      update(updates);
+      return;
+    }
+    ownSchema = paramsSchema ?? ownSchema;
+    ownCallback = (callback as ToolHandler | undefined) ?? ownCallback;
+    apply(updates);
+  };
 }
 
 /**
@@ -139,7 +189,7 @@ export function addIntentToTools(server: McpServer): void {
   (server as { registerTool: unknown }).registerTool = (...args: unknown[]) => {
     const tool = registerTool(...args);
     try {
-      addIntentArgument(tool, args[2]);
+      addIntentArgument(tool, args[2] as ToolHandler);
     } catch {
       // A schema that can't be converted must not stop the tool from serving.
     }

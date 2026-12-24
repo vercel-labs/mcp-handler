@@ -196,9 +196,11 @@ removes `intent` before the tool validates its arguments, so the tool gets
 `{ id }` as before, and a schema that rejects unknown arguments still passes.
 A call that leaves `intent` out is accepted.
 
-Two kinds of tools are left as they are: a tool that has its own `intent`
-argument, and a tool whose input schema is not one plain object (a union, for
-example).
+Some tools are left as they are: a tool that has its own `intent` argument,
+a tool that takes keys of any name (a record, for example), where `intent`
+could be one of its own, and a tool whose input schema is not one plain
+object (a union, for example). A tool you change later with `tool.update()`
+keeps the argument.
 
 The option is off by default: it changes the schema of every tool, which costs
 each client a few tokens per tool. For now the handler only asks for the
