@@ -65,11 +65,14 @@ export type McpHandlerOptions = McpServerOptions & {
   experimental_webMcp?: WebMcpOptions;
   /**
    * Adds an `intent` argument to every tool, where agents say in one sentence
-   * why they call it. The argument is removed before the tool validates and
-   * receives its arguments. A tool that has its own `intent` argument, or
-   * whose input schema is not one plain object, is left as it is.
+   * why they call it, and records it on the span of the call as
+   * `vercel.mcp.intent`, with emails and common credentials removed. The
+   * argument is removed before the tool validates and receives its
+   * arguments. A tool that has its own `intent` argument, or whose input
+   * schema is not one plain object, is left as it is. Does nothing when no
+   * spans are written.
    *
-   * @experimental What agents write is not recorded anywhere yet.
+   * @experimental
    * @default false
    */
   experimental_intent?: boolean;
@@ -157,9 +160,11 @@ export function initializeMcpApiHandler(
       if (telemetryRoute !== undefined) {
         reportAttributes = instrumentMcpServer(server, ctx, telemetryRoute);
       }
-      if (experimental_intent) {
-        addIntentToTools(server);
-      }
+      // With no span to record it on, an intent would go nowhere.
+      const stopAddingIntent =
+        experimental_intent && reportAttributes
+          ? addIntentToTools(server, reportAttributes)
+          : undefined;
       // With no span to record it on and no `onEvent`, a report would go
       // nowhere.
       const hasFeedbackSink = reportAttributes !== undefined || onEvent;
@@ -169,6 +174,8 @@ export function initializeMcpApiHandler(
       }
       const toolNames = trackToolNames(server);
       await initializeServer(server);
+      // The feedback tool has a field for the task already.
+      stopAddingIntent?.();
       registerFeedbackTool(server, toolNames, {
         reportAttributes,
         onFeedback:

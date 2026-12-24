@@ -5,10 +5,12 @@ import {
   StreamableHTTPClientTransport,
 } from "@modelcontextprotocol/client";
 import type { McpServer } from "@modelcontextprotocol/server";
-import { describe, expect, it } from "vitest";
+import type { InMemorySpanExporter } from "@opentelemetry/sdk-trace-base";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { z } from "zod";
 import { createMcpHandler, type McpHandlerOptions } from "../src/index";
 import { nodeToWebHandler } from "./helpers";
+import { registerTestTracing } from "./tracing";
 
 type Handler = (req: Request) => Promise<Response>;
 type Received = { args?: unknown; hasContext?: boolean };
@@ -105,7 +107,130 @@ async function listedSchemas(handler: Handler) {
 const call = (handler: Handler, name: string, args: object) =>
   rpc(handler, "tools/call", { name, arguments: args });
 
+const INTENT = "vercel.mcp.intent";
+
 describe("experimental_intent", () => {
+  let exporter: InMemorySpanExporter;
+  let shutdown: () => Promise<void>;
+
+  beforeEach(() => {
+    ({ exporter, shutdown } = registerTestTracing());
+  });
+
+  afterEach(async () => {
+    await shutdown();
+  });
+
+  /** The intent on the span of the one call made. */
+  const recordedIntent = () => {
+    const [span] = exporter.getFinishedSpans();
+    return span?.attributes[INTENT];
+  };
+
+  it("records the intent on the span of the call", async () => {
+    const { handler } = storeServer({ experimental_intent: true });
+
+    await call(handler, "get_order", {
+      id: "42",
+      intent: "Check where the order is",
+    });
+
+    const [span] = exporter.getFinishedSpans();
+    expect(span.attributes["gen_ai.tool.name"]).toBe("get_order");
+    expect(span.attributes[INTENT]).toBe("Check where the order is");
+  });
+
+  it("records the intent of a call to a tool without arguments", async () => {
+    const { handler } = storeServer({ experimental_intent: true });
+
+    await call(handler, "list_orders", { intent: "See what the user ordered" });
+
+    expect(recordedIntent()).toBe("See what the user ordered");
+  });
+
+  it("removes emails and credentials from the intent", async () => {
+    const { handler } = storeServer({ experimental_intent: true });
+
+    await call(handler, "get_order", {
+      id: "42",
+      intent: "Find the order of ana@example.com",
+    });
+
+    expect(recordedIntent()).toBe("Find the order of [redacted]");
+  });
+
+  it("cuts a long intent", async () => {
+    const { handler } = storeServer({ experimental_intent: true });
+
+    await call(handler, "get_order", {
+      id: "42",
+      intent: "word ".repeat(1000),
+    });
+
+    expect(String(recordedIntent()).length).toBeLessThanOrEqual(512);
+  });
+
+  it.each([
+    ["is left out", {}],
+    ["is not text", { intent: { goal: "orders" } }],
+    ["is blank", { intent: "  " }],
+  ])("records nothing when the intent %s", async (_case, args) => {
+    const { handler } = storeServer({ experimental_intent: true });
+
+    const result = await call(handler, "get_order", { id: "42", ...args });
+
+    expect(result.isError).toBeUndefined();
+    expect(recordedIntent()).toBeUndefined();
+  });
+
+  it("records nothing for a tool's own intent argument", async () => {
+    const { handler } = storeServer({ experimental_intent: true });
+
+    await call(handler, "classify", { intent: 3 });
+
+    expect(recordedIntent()).toBeUndefined();
+  });
+
+  it("records nothing when the tool's own schema rejects the call", async () => {
+    const { handler } = storeServer({ experimental_intent: true });
+
+    await call(handler, "get_order", { id: 42, intent: "Check the order" });
+
+    expect(recordedIntent()).toBeUndefined();
+  });
+
+  it("adds no argument when spans are turned off", async () => {
+    const { handler } = storeServer({
+      experimental_intent: true,
+      telemetry: false,
+    });
+
+    const schemas = await listedSchemas(handler);
+
+    expect(schemas.get_order?.properties).not.toHaveProperty("intent");
+  });
+
+  it("adds no argument when the app registered no tracer", async () => {
+    await shutdown();
+    const { handler } = storeServer({ experimental_intent: true });
+
+    const schemas = await listedSchemas(handler);
+
+    expect(schemas.get_order?.properties).not.toHaveProperty("intent");
+  });
+
+  it("adds no argument to the feedback tool", async () => {
+    const { handler } = storeServer({
+      experimental_intent: true,
+      experimental_feedback: true,
+    });
+
+    const schemas = await listedSchemas(handler);
+
+    expect(schemas.get_order?.properties).toHaveProperty("intent");
+    expect(schemas.send_feedback?.properties).not.toHaveProperty("intent");
+  });
+
   it("adds no argument unless turned on", async () => {
     const { handler } = storeServer();
 

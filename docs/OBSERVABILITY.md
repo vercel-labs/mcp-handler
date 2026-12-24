@@ -123,8 +123,9 @@ measured only for spans that are recorded: an unsampled request costs nothing. N
 runs, such as progress, are not part of the response size.
 
 `mcp-handler` never records tool arguments, results, error messages, user IDs
-or raw user agents. The one exception is the bounded fields of a
-[feedback report](#feedback-from-agents), when you turn that on. Tool and prompt names are recorded only when the server
+or raw user agents. The exceptions are the bounded fields of a
+[feedback report](#feedback-from-agents) and the
+[intent of a call](#asking-agents-why-they-call-a-tool), when you turn those on. Tool and prompt names are recorded only when the server
 answered with a result or a URL elicitation request, which only a registered
 tool or prompt can send, so names a client invents never become attributes.
 
@@ -268,9 +269,16 @@ Two kinds of tools are left as they are: a tool that has its own `intent`
 argument, and a tool whose input schema is not one plain object (a union, for
 example).
 
+What the agent writes is recorded on the span of the call as
+`vercel.mcp.intent`, cut to 512 characters, with emails and common
+credentials replaced by `[redacted]`. Nothing is recorded when the agent
+leaves it out, or when the tool's own schema rejects the call.
+
 The option is off by default: it changes the schema of every tool, which costs
-each client a few tokens per tool. For now the handler only asks for the
-intent and removes it. It is not written to the span or to `onEvent` yet.
+each client a few tokens per tool, and it records text an agent wrote about
+the user's task. It adds no argument when no spans are written (`telemetry:
+false`, or no tracer provider), and none to the
+[feedback tool](#feedback-from-agents), which asks for the task itself.
 
 ## MCP Events
 

@@ -136,20 +136,23 @@ function redact(text: string): string {
   return redacted;
 }
 
-/** A report's text, cut to its limit, with emails and credentials removed. */
-function redactedText(value: unknown): string | undefined {
+/** An agent's text, cut to its limit, with emails and credentials removed. */
+export function redactedText(
+  value: unknown,
+  maxLength = MAX_TEXT_LENGTH,
+): string | undefined {
   if (typeof value !== "string") {
     return undefined;
   }
   // Bounded before the patterns run, whatever the client sent.
-  const window = MAX_TEXT_LENGTH + REDACTION_MARGIN;
+  const window = maxLength + REDACTION_MARGIN;
   // A cut text may end in half a credential, which no pattern matches.
   const bounded =
     value.length > window
       ? value.slice(0, window).replace(/[\w.~+/=@%-]+$/, "")
       : value;
   const text = redact(bounded)
-    .slice(0, MAX_TEXT_LENGTH)
+    .slice(0, maxLength)
     .replace(/[\uD800-\uDBFF]$/, "")
     .trim();
   return text || undefined;
