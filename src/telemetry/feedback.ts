@@ -10,10 +10,10 @@ import type { Attributes } from "./otel-api";
  * The feedback tool: an agent reports that the server's tools were missing,
  * broken or confusing. The report goes two ways:
  *
- * - Its bounded fields become attributes of that call's span: a value from a
- *   fixed set, the name of a tool the server registered, or a short model
- *   name. The text of a report never becomes an attribute.
- * - The whole report, text included, goes to the app's `onEvent`.
+ * - It becomes attributes of that call's span: a value from a fixed set, the
+ *   name of a tool the server registered, a short model name, and the
+ *   report's text with emails and credentials removed.
+ * - The same report goes to the app's `onEvent`.
  */
 
 export const FEEDBACK_TOOL_NAME = "send_feedback";
@@ -23,13 +23,34 @@ export const FEEDBACK_ATTRIBUTES = {
   impact: "vercel.mcp.feedback.impact",
   tool: "vercel.mcp.feedback.tool",
   model: "vercel.mcp.feedback.model",
+  task: "vercel.mcp.feedback.task",
+  expected: "vercel.mcp.feedback.expected",
+  actual: "vercel.mcp.feedback.actual",
 } as const;
+
+/**
+ * Added to the server's instructions, which a client reads when it connects:
+ * an agent that loads tools on demand may never see the tool's description.
+ */
+const FEEDBACK_INSTRUCTIONS = `If one of this server's tools fails, is confusing, or is missing, call the ${FEEDBACK_TOOL_NAME} tool once to tell the server's developers.`;
+
+/** `options` with the feedback tool mentioned in the server's instructions. */
+export function withFeedbackInstructions<T extends { instructions?: string }>(
+  options: T,
+): T {
+  const instructions = options.instructions
+    ? `${options.instructions}\n\n${FEEDBACK_INSTRUCTIONS}`
+    : FEEDBACK_INSTRUCTIONS;
+  return { ...options, instructions };
+}
 
 const FEEDBACK_TYPES = ["bug", "friction", "feature"] as const;
 const FEEDBACK_IMPACTS = ["blocked", "worked_around", "minor"] as const;
 /** Model names are the agent's own claim, so only their shape is checked. */
 const MODEL_NAME = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,63}$/;
 const MAX_TOOL_NAME_LENGTH = 128;
+/** Room for a client's prefix, or for an agent that lists several tools. */
+const MAX_TOOL_VALUE_LENGTH = 512;
 const MAX_TEXT_LENGTH = 2000;
 /**
  * How far past the limit the text is read before it is cut, so an email or a
@@ -78,8 +99,9 @@ const INPUT_JSON_SCHEMA = {
     },
     tool: {
       type: "string",
-      maxLength: MAX_TOOL_NAME_LENGTH,
-      description: "The name of the tool this is about, if it is about one.",
+      maxLength: MAX_TOOL_VALUE_LENGTH,
+      description:
+        "The name of the one tool this is most about, if it is about one.",
     },
     model: {
       type: "string",
@@ -136,6 +158,52 @@ function oneOf<T extends string>(
   return values.find((allowed) => allowed === value);
 }
 
+/** What clients put between their own prefix and a tool's name. */
+const CLIENT_SEPARATORS = ["__", ".", "/", ":"];
+
+/** Quotes, brackets and sentence punctuation an agent may wrap a name in. */
+const SURROUNDING_PUNCTUATION = /^[`'"(\[]+|[`'")\].!?]+$/g;
+
+/**
+ * The registered tool a report names. Agents rarely send the bare name: a
+ * client prefixes it (`mcp__server__tool`), or the agent lists several. The
+ * first one that is a registered tool counts. A name that only ends like a
+ * tool's, such as `web_search` for `search`, is another tool.
+ */
+function namedTool(
+  value: unknown,
+  toolNames: ReadonlySet<string>,
+): string | undefined {
+  if (typeof value !== "string") {
+    return undefined;
+  }
+  const bounded = value.slice(0, MAX_TOOL_VALUE_LENGTH).trim();
+  // A tool's own name may hold what separates the names of a list.
+  if (toolNames.has(bounded)) {
+    return bounded;
+  }
+  for (const listed of bounded.split(/[\s,;]+/)) {
+    const part = listed.replace(SURROUNDING_PUNCTUATION, "");
+    if (toolNames.has(part)) {
+      return part;
+    }
+    let longest: string | undefined;
+    for (const name of toolNames) {
+      const prefix = part.slice(0, part.length - name.length);
+      const isPrefixed =
+        part.endsWith(name) &&
+        CLIENT_SEPARATORS.some((separator) => prefix.endsWith(separator));
+      if (isPrefixed && name.length > (longest?.length ?? 0)) {
+        longest = name;
+      }
+    }
+    if (longest) {
+      return longest;
+    }
+  }
+  return undefined;
+}
+
 function redact(text: string): string {
   let redacted = text;
   for (const pattern of REDACTED_PATTERNS) {
@@ -178,10 +246,11 @@ export function readFeedback(
     feedback.impact = impact;
   }
   // Only a registered tool: names an agent invents are unbounded.
-  const { tool, model } = input;
-  if (typeof tool === "string" && toolNames.has(tool)) {
+  const tool = namedTool(input.tool, toolNames);
+  if (tool) {
     feedback.tool = tool;
   }
+  const { model } = input;
   // A credential has the shape of a model name, and this becomes an attribute.
   const isModelName =
     typeof model === "string" &&
@@ -199,10 +268,13 @@ export function readFeedback(
   return feedback;
 }
 
-/** The span attributes of a report: its bounded fields, never its text. */
+/** The span attributes of a report. */
 export function feedbackAttributes(feedback: McpFeedback): Attributes {
   const attributes: Attributes = {};
-  for (const field of ["type", "impact", "tool", "model"] as const) {
+  const fields = Object.keys(FEEDBACK_ATTRIBUTES) as Array<
+    keyof typeof FEEDBACK_ATTRIBUTES
+  >;
+  for (const field of fields) {
     const value = feedback[field];
     if (value) {
       attributes[FEEDBACK_ATTRIBUTES[field]] = value;

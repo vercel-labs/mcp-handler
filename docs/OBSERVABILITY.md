@@ -123,8 +123,9 @@ measured only for spans that are recorded: an unsampled request costs nothing. N
 runs, such as progress, are not part of the response size.
 
 `mcp-handler` never records tool arguments, results, error messages, user IDs
-or raw user agents. The one exception is the bounded fields of a
-[feedback report](#feedback-from-agents), when you turn that on. Tool and prompt names are recorded only when the server
+or raw user agents. The one exception is a
+[feedback report](#feedback-from-agents), when you turn that on: its bounded
+fields and what the agent wrote, which can quote an error message. Tool and prompt names are recorded only when the server
 answered with a result or a URL elicitation request, which only a registered
 tool or prompt can send, so names a client invents never become attributes.
 
@@ -196,16 +197,37 @@ attributes:
 | `vercel.mcp.feedback.impact` | `blocked`, `worked_around` or `minor`                                  |
 | `vercel.mcp.feedback.tool`   | The tool the report is about, when it is one your server registered    |
 | `vercel.mcp.feedback.model`  | The model the agent says it is, when it is a short name without spaces |
+| `vercel.mcp.feedback.task`   | What the agent was trying to do                                        |
+| `vercel.mcp.feedback.expected` | What it expected your tools to do                                    |
+| `vercel.mcp.feedback.actual` | What happened instead                                                  |
 
-These are the only tool arguments `mcp-handler` records, and only because each
-is bounded: a value from a fixed set, the name of a registered tool, or a
-short model name. Anything else an agent sends is left out, and the call still
+These are the only tool arguments `mcp-handler` records. The first four are
+bounded: a value from a fixed set, the name of a registered tool, or a short
+model name. Agents often name a tool the way their client does
+(`mcp__server__tool`) or list several, so the first registered tool found in
+the value counts. A name that only ends like one of your tools, such as
+`web_search` for `search`, is not counted as that tool. Anything else an agent sends is left out, and the call still
 succeeds, so a report never costs the agent a retry. The model is the agent's
 own claim and is not verified.
 
-An agent can also say what it was doing, in three text fields: `task`,
-`expected` and `actual`. Text is never written to a span. To read it, handle
-the `FEEDBACK_RECEIVED` event in `onEvent`, and keep it wherever you like:
+The last three are the agent's own words. Each is cut to 2,000 characters, and
+email addresses and common credentials (bearer and basic tokens, JWTs, API
+keys with a known prefix, the password in a URL, and values after `password`,
+`secret`, `token` or `api_key`) are replaced with `[redacted]` before the text
+is recorded. Control characters are removed. That catches common shapes, not
+everything: phone numbers, card numbers and keys with no known shape pass
+through, so treat the text as something a user's data can be in. Anyone who
+can call your server can send a report, so treat it as untrusted text too,
+for example before handing it to a model. This is the one place `mcp-handler` records what an
+agent wrote, and only for this tool.
+
+With feedback on, `mcp-handler` also adds one sentence to your server's
+`instructions`, after your own, telling agents the tool exists. Clients that
+load tools on demand may otherwise never show an agent the tool. Don't
+register a `send_feedback` tool of your own with the option on: yours is
+kept, but the sentence is still added and would send agents to it.
+
+To handle reports yourself, read the `FEEDBACK_RECEIVED` event in `onEvent`:
 
 ```ts
 createMcpHandler(initialize, {
@@ -220,14 +242,9 @@ createMcpHandler(initialize, {
 });
 ```
 
-`event.feedback` has the four fields above and the three text fields, each
-only when the agent sent it. Each text field is cut to 2,000 characters, and
-email addresses and common credentials (bearer and basic tokens, JWTs, API
-keys with a known prefix, the password in a URL, and values after
-`password`, `secret`, `token` or `api_key`) are replaced with `[redacted]`.
-Control characters are removed. That catches common shapes, not everything:
-phone numbers, card numbers and keys with no known shape pass through, so
-treat the text as something a user's data can be in. The `REQUEST_RECEIVED` event still carries the request as the client sent
+`event.feedback` has the same seven fields as the span, each only when the
+agent sent it, with the same redaction. The `REQUEST_RECEIVED` event still
+carries the request as the client sent
 it, as it does for every tool. An `onEvent` that throws or rejects does not
 fail the agent's call.
 
