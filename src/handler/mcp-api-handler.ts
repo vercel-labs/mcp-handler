@@ -6,6 +6,7 @@ import {
 } from "@modelcontextprotocol/server";
 import type {
   McpEvent,
+  McpFeedbackEvent,
   McpRequestEvent,
   McpErrorEvent,
 } from "../lib/log-helper";
@@ -19,6 +20,7 @@ import {
   instrumentMcpServer,
   type McpTelemetryOptions,
 } from "../telemetry";
+import { registerFeedbackTool, trackToolNames } from "../telemetry/feedback";
 import { addIntentToTools } from "../telemetry/intent";
 
 export type { McpTelemetryOptions };
@@ -79,6 +81,20 @@ export type McpHandlerOptions = McpServerOptions & {
    * Set to `false` to write none.
    */
   telemetry?: false | McpTelemetryOptions;
+  /**
+   * Adds a `send_feedback` tool that agents call to report a tool that failed,
+   * was confusing, or is missing. Each report is recorded on its MCP span as
+   * `vercel.mcp.feedback.*` attributes, for Vercel's MCP observability, and
+   * handed to `onEvent` as a `FEEDBACK_RECEIVED` event with its text.
+   *
+   * The tool is added only when a report has somewhere to go: spans are
+   * written, or `onEvent` is set. A tool of your own named `send_feedback` is
+   * left as it is.
+   *
+   * @experimental
+   * @default false
+   */
+  experimental_feedback?: boolean;
 };
 
 export function initializeMcpApiHandler(
@@ -98,6 +114,7 @@ export function initializeMcpApiHandler(
     experimental_webMcp,
     experimental_intent = false,
     telemetry,
+    experimental_feedback = false,
     ...mcpServerOptions
   } = options;
 
@@ -136,13 +153,34 @@ export function initializeMcpApiHandler(
   const sdkHandler = createSdkMcpHandler(
     async (ctx) => {
       const server = new McpServer(serverInfo, mcpServerOptions);
+      let reportAttributes;
       if (telemetryRoute !== undefined) {
-        instrumentMcpServer(server, ctx, telemetryRoute);
+        reportAttributes = instrumentMcpServer(server, ctx, telemetryRoute);
       }
       if (experimental_intent) {
         addIntentToTools(server);
       }
+      // With no span to record it on and no `onEvent`, a report would go
+      // nowhere.
+      const hasFeedbackSink = reportAttributes !== undefined || onEvent;
+      if (!experimental_feedback || !hasFeedbackSink) {
+        await initializeServer(server);
+        return server;
+      }
+      const toolNames = trackToolNames(server);
       await initializeServer(server);
+      registerFeedbackTool(server, toolNames, {
+        reportAttributes,
+        onFeedback:
+          onEvent &&
+          ((feedback) =>
+            onEvent(
+              createEvent<McpFeedbackEvent>({
+                type: "FEEDBACK_RECEIVED",
+                feedback,
+              }),
+            )),
+      });
       return server;
     },
     {

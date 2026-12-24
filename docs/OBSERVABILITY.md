@@ -123,7 +123,8 @@ measured only for spans that are recorded: an unsampled request costs nothing. N
 runs, such as progress, are not part of the response size.
 
 `mcp-handler` never records tool arguments, results, error messages, user IDs
-or raw user agents. Tool and prompt names are recorded only when the server
+or raw user agents. The one exception is the bounded fields of a
+[feedback report](#feedback-from-agents), when you turn that on. Tool and prompt names are recorded only when the server
 answered with a result or a URL elicitation request, which only a registered
 tool or prompt can send, so names a client invents never become attributes.
 
@@ -171,6 +172,73 @@ the default. The report applies only when the call's answer is an `isError`
 result, so it can never mark a successful call as failed, and every outcome
 except `request_error` sets the span status to `ERROR`. It does nothing when
 telemetry is off or no tracer provider is registered.
+
+## Feedback from agents
+
+An agent that could not do what it was asked usually just stops, and you never
+hear why. With `experimental_feedback`, your server gets one more tool,
+`send_feedback`, that an agent calls to say a tool failed, was confusing, or is
+missing:
+
+```ts
+createMcpHandler(initialize, {
+  experimental_feedback: true,
+});
+```
+
+The tool is off by default, and none of your own tools change. Each report is
+an ordinary `tools/call` span for `send_feedback`, with what the agent said as
+attributes:
+
+| Attribute                    | Value                                                                  |
+| ---------------------------- | ---------------------------------------------------------------------- |
+| `vercel.mcp.feedback.type`   | `bug`, `friction` or `feature`                                         |
+| `vercel.mcp.feedback.impact` | `blocked`, `worked_around` or `minor`                                  |
+| `vercel.mcp.feedback.tool`   | The tool the report is about, when it is one your server registered    |
+| `vercel.mcp.feedback.model`  | The model the agent says it is, when it is a short name without spaces |
+
+These are the only tool arguments `mcp-handler` records, and only because each
+is bounded: a value from a fixed set, the name of a registered tool, or a
+short model name. Anything else an agent sends is left out, and the call still
+succeeds, so a report never costs the agent a retry. The model is the agent's
+own claim and is not verified.
+
+An agent can also say what it was doing, in three text fields: `task`,
+`expected` and `actual`. Text is never written to a span. To read it, handle
+the `FEEDBACK_RECEIVED` event in `onEvent`, and keep it wherever you like:
+
+```ts
+createMcpHandler(initialize, {
+  experimental_feedback: true,
+  onEvent: (event) => {
+    if (event.type === "FEEDBACK_RECEIVED") {
+      console.log(event.feedback);
+      // { type: "bug", impact: "blocked", tool: "search_docs",
+      //   task: "Find the refund policy", actual: "search_docs timed out" }
+    }
+  },
+});
+```
+
+`event.feedback` has the four fields above and the three text fields, each
+only when the agent sent it. Each text field is cut to 2,000 characters, and
+email addresses and common credentials (bearer tokens, JWTs, and API keys
+with a known prefix) are replaced with `[redacted]`. That catches common
+shapes, not everything, so treat the text as something a user's data can be
+in. The `REQUEST_RECEIVED` event still carries the request as the client sent
+it, as it does for every tool. An `onEvent` that throws or rejects does not
+fail the agent's call.
+
+The tool is added only when a report has somewhere to go: spans are written,
+or `onEvent` is set. If your server already registers a tool named
+`send_feedback`, yours is kept and `mcp-handler` adds none. A report made in a
+request your sampling rule drops gets no span, and still reaches `onEvent`.
+
+Vercel counts `send_feedback` calls with your other tool calls. To leave them
+out of a view, filter on `gen_ai.tool.name`.
+
+A server that does not use `mcp-handler` can report the same way: register a
+`send_feedback` tool and set these attributes on its `tools/call` span.
 
 ## Asking agents why they call a tool
 
@@ -238,3 +306,5 @@ createMcpHandler(initialize, {
 - `telemetry.route`: a bounded label for this endpoint, to tell apart several
   MCP endpoints in one project. Don't derive it from the URL path.
 - `telemetry: false`: write no spans.
+- `experimental_feedback: true`: add the `send_feedback` tool, described in
+  [Feedback from agents](#feedback-from-agents).
