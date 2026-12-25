@@ -115,7 +115,7 @@ See [Authorization](docs/AUTHORIZATION.md) for wiring details.
 
 - [Client Integration](docs/CLIENTS.md) - Claude Desktop, Cursor, Windsurf setup
 - [Authorization](docs/AUTHORIZATION.md) - OAuth and token verification
-- [Advanced Usage](docs/ADVANCED.md) - Dynamic routing, Nuxt, configuration options
+- [Advanced Usage](docs/ADVANCED.md) - Dynamic routing, Nuxt, configuration options, serverless timeouts
 - [WebMCP Bridge](docs/WEBMCP.md) - Expose allowlisted tools to in-page agents (experimental)
 - [Observability](docs/OBSERVABILITY.md) - OpenTelemetry spans for Vercel's MCP observability
 - [MCP Events](docs/MCP_EVENTS.md) - Register draft webhook subscription methods with application-owned storage and delivery (experimental)

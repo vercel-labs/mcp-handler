@@ -53,6 +53,30 @@ type McpHandlerOptions = ServerOptions & {
 };
 ```
 
+## Serverless Timeouts
+
+If your logs show `Task timed out` errors on the MCP route while tool calls
+still work, an idle client stream is probably holding the function open.
+
+Clients on the 2026-07-28 protocol can open a `subscriptions/listen` stream to
+hear about changes, such as a new tool list. The stream stays open until the
+client closes it, so a serverless function keeps running until the platform
+stops it. The client can then open another stream.
+
+If your server doesn't send change notifications, turn these streams off:
+
+```typescript
+const handler = createMcpHandler(
+  (server) => {
+    // Register your tools here
+  },
+  { maxSubscriptions: 0 },
+);
+```
+
+The handler then answers each `subscriptions/listen` request right away with a
+"Subscription limit reached" error. Tool calls work as before.
+
 ## Nuxt Usage
 
 ```typescript
