@@ -80,6 +80,8 @@ Every MCP message gets one `SERVER` span named `{method}`, or
 | `rpc.response.status_code`| The JSON-RPC error code, when the answer is an error                                             |
 | `vercel.rpc.request.size` | Bytes of the request or notification, serialized as compact UTF-8 JSON                           |
 | `vercel.rpc.response.size`| Bytes of the response, serialized the same way; absent on notifications and when the connection closed first |
+| `mcp.request.argument`    | Opt-in: `tools/call` arguments as a JSON string, captured with `telemetry.capturePayloads`        |
+| `mcp.response.value`      | Opt-in: a `tools/call` result or JSON-RPC error as a JSON string, captured the same way           |
 
 A JSON-RPC parse, request, method or params error (including an unknown tool
 or prompt), a missing client capability, an unsupported protocol version,
@@ -114,24 +116,84 @@ drop. As a link, a span is recorded exactly when the request is sampled, so
 Vercel's counts follow your sampling rule.
 
 The two sizes are how large each JSON-RPC message is, so you can see which
-tools send an agent the most data. A size is a number: the arguments and the
-result themselves are never recorded. Both count the whole message, including
-its JSON-RPC envelope and `_meta`, and not the HTTP body, which can carry
-several messages or a stream. A message is measured as compact JSON, so a
-pretty-printed request weighs less here than it did on the wire. Sizes are
-measured only for spans that are recorded: an unsampled request costs nothing. Notifications the server sends while a request
-runs, such as progress, are not part of the response size.
+tools send an agent the most data. A size is just a number: the arguments and
+the result are recorded only when you opt into
+[payload capture](#capturing-tool-payloads). Both count the whole message,
+including its JSON-RPC envelope and `_meta`, and not the HTTP body, which can
+carry several messages or a stream. A message is measured as compact JSON, so
+a pretty-printed request weighs less here than it did on the wire. Sizes are
+measured only for spans that are recorded: an unsampled request costs
+nothing. Notifications the server sends while a request runs, such as
+progress, are not part of the response size.
 
-`mcp-handler` never records tool arguments, results, error messages, user IDs
-or raw user agents. Tool and prompt names are recorded only when the server
-answered with a result or a URL elicitation request, which only a registered
-tool or prompt can send, so names a client invents never become attributes.
+By default, `mcp-handler` never records tool arguments, results, error messages,
+user IDs or raw user agents. Tool and prompt names are recorded only when the
+server answered with a result or a URL elicitation request, which only a
+registered tool or prompt can send, so names a client invents never become
+attributes. `telemetry.capturePayloads` opts into recording tool payloads, as
+described below.
 
 HTTP requests that never reach your server get no MCP span: a request
 rejected by `withMcpAuth`, and one the MCP SDK rejects first (an invalid
 envelope, an unsupported protocol revision, mismatched headers). Neither does
 `subscriptions/listen`, which the MCP SDK serves as a long-lived stream
 without handing it to your server.
+
+## Capturing tool payloads
+
+Tool arguments and results can contain user data, so they are off by default.
+Set `telemetry.capturePayloads` to record them on `tools/call` spans as the
+OpenLLMetry attributes `mcp.request.argument` (the JSON-RPC
+`params.arguments`) and `mcp.response.value` (the JSON-RPC `result`, or the
+`error` for an error answer), each a JSON string:
+
+```ts
+createMcpHandler(initialize, {
+  telemetry: {
+    capturePayloads: {
+      maxBytes: 16_384,
+      redact: (value, kind, toolName) => {
+        if (
+          kind === "argument" &&
+          toolName === "create_payment" &&
+          value &&
+          typeof value === "object" &&
+          !Array.isArray(value)
+        ) {
+          return { ...value, card: "[redacted]" };
+        }
+        return value;
+      },
+    },
+  },
+});
+```
+
+- `capturePayloads: true` enables capture with the defaults; an options object
+  enables capture with the options below. Omitted or `false` records neither
+  attribute.
+- `maxBytes`: the maximum UTF-8 byte length of each captured JSON string,
+  65536 by default. A payload that serializes larger is replaced with valid
+  JSON shaped `{"truncated":true,"value":"..."}`, cut so the attribute stays
+  within the cap. If `maxBytes` is smaller than that 29-byte wrapper, the
+  payload is cut to a JSON string instead, and omitted when even an empty
+  string cannot fit. Values below 1 or non-finite values fall back to the
+  default; fractional values are rounded down.
+- `redact(value, kind, toolName)`: called before serialization with a copy of
+  the raw argument or response (`kind` is `"argument"` or `"response"`) and
+  the tool name the client requested, including when the call is cancelled,
+  disabled or answered with an error. The tool name is passed only to your
+  redactor and is not recorded as an attribute. Mutating `value` cannot change
+  what the client receives. Return the value to record, or `undefined` to
+  leave the attribute off. A redactor that throws leaves the attribute off.
+- Payloads are recorded only on `tools/call` spans, only when the span is
+  recorded, and never for a call whose request ID is ambiguous within a batch.
+  Values that cannot be serialized, such as circular objects or BigInts, are
+  omitted. None of these cases affect the tool call itself.
+
+These are the OpenLLMetry attribute names for MCP tool payloads. Capture is
+off by default; leave it off if your app must not record tool arguments or
+results.
 
 ## Reporting why a tool failed
 
@@ -205,4 +267,7 @@ createMcpHandler(initialize, {
 
 - `telemetry.route`: a bounded label for this endpoint, to tell apart several
   MCP endpoints in one project. Don't derive it from the URL path.
+- `telemetry.capturePayloads`: opt in to recording `tools/call` arguments and
+  results as JSON strings, with optional `maxBytes` and `redact`. Off by
+  default.
 - `telemetry: false`: write no spans.

@@ -16,6 +16,7 @@ import {
   type McpTracing,
   type SpanContext,
 } from "./otel-api";
+import type { McpPayloadCaptureOptions } from "./index";
 import { clientTraceFrom, clientTraceLinks } from "./trace-context";
 
 /**
@@ -82,6 +83,15 @@ const TARGET_ATTRIBUTES: Record<string, string> = {
   "tools/call": "gen_ai.tool.name",
   "prompts/get": "gen_ai.prompt.name",
 };
+
+/** OpenLLMetry's attribute keys for MCP tool arguments and results. */
+const PAYLOAD_ATTRIBUTES = {
+  argument: "mcp.request.argument",
+  response: "mcp.response.value",
+} as const;
+
+/** Default cap for one captured payload, in UTF-8 bytes. */
+const DEFAULT_MAX_PAYLOAD_BYTES = 65536;
 
 const PROTOCOL_VERSION_META_KEY = "io.modelcontextprotocol/protocolVersion";
 const MAX_REQUEST_ID_LENGTH = 128;
@@ -215,6 +225,189 @@ function jsonSize(message: unknown): number | undefined {
   }
 }
 
+type PayloadOptions = {
+  maxBytes: number;
+  redact?: McpPayloadCaptureOptions["redact"];
+};
+
+/** Normalizes `capturePayloads` to its options, or `undefined` when off. */
+function payloadOptionsOf(
+  capturePayloads: boolean | McpPayloadCaptureOptions | undefined,
+): PayloadOptions | undefined {
+  if (capturePayloads === true) {
+    return { maxBytes: DEFAULT_MAX_PAYLOAD_BYTES };
+  }
+  if (typeof capturePayloads !== "object" || capturePayloads === null) {
+    return undefined;
+  }
+  const { maxBytes, redact } = capturePayloads;
+  return {
+    maxBytes:
+      typeof maxBytes === "number" &&
+      Number.isFinite(maxBytes) &&
+      maxBytes >= 1
+        ? Math.floor(maxBytes)
+        : DEFAULT_MAX_PAYLOAD_BYTES,
+    redact: typeof redact === "function" ? redact : undefined,
+  };
+}
+
+/** Whether the last UTF-16 code unit is a high surrogate (a split pair). */
+function endsWithHighSurrogate(text: string): boolean {
+  if (text.length === 0) {
+    return false;
+  }
+  const code = text.charCodeAt(text.length - 1);
+  return code >= 0xd800 && code <= 0xdbff;
+}
+
+/**
+ * The largest prefix of `json` that fits in `maxBytes` UTF-8 bytes once
+ * JSON-stringified and passed through `wrap`, without splitting a surrogate
+ * pair.
+ */
+function largestFittingPrefix(
+  json: string,
+  maxBytes: number,
+  wrap: (quoted: string) => string = (quoted) => quoted,
+): string {
+  let low = 0;
+  let high = Math.min(json.length, maxBytes);
+  while (low < high) {
+    const mid = Math.ceil((low + high) / 2);
+    let candidate = json.slice(0, mid);
+    if (endsWithHighSurrogate(candidate)) {
+      candidate = candidate.slice(0, -1);
+    }
+    if (byteLength(wrap(JSON.stringify(candidate))) <= maxBytes) {
+      low = mid;
+    } else {
+      high = mid - 1;
+    }
+  }
+  let raw = json.slice(0, low);
+  if (endsWithHighSurrogate(raw)) {
+    raw = raw.slice(0, -1);
+  }
+  return raw;
+}
+
+/** The largest valid JSON truncation that fits in `maxBytes` UTF-8 bytes. */
+function truncatePayload(
+  json: string,
+  maxBytes: number,
+): string | undefined {
+  const wrapperStart = '{"truncated":true,"value":';
+  const wrapperEnd = "}";
+  const wrapperBytes = byteLength(wrapperStart) + byteLength(wrapperEnd);
+
+  if (maxBytes < wrapperBytes + 2) {
+    // Too small for the wrapper: keep as much of the payload's JSON text as
+    // fits in a JSON string, if one fits at all.
+    if (maxBytes < 2) {
+      return undefined;
+    }
+    return JSON.stringify(largestFittingPrefix(json, maxBytes));
+  }
+
+  const raw = largestFittingPrefix(
+    json,
+    maxBytes,
+    (quoted) => `${wrapperStart}${quoted}${wrapperEnd}`,
+  );
+  return `${wrapperStart}${JSON.stringify(raw)}${wrapperEnd}`;
+}
+
+/**
+ * An isolated copy of `value` for the redactor to change, so a redactor that
+ * mutates in place cannot rewrite the JSON-RPC response sent to the client.
+ * `structuredClone` handles circular values; JSON cloning is the fallback, and
+ * a value neither can copy is omitted. Throws when `value` cannot be copied.
+ */
+function cloneForRedact(value: unknown): unknown {
+  if (typeof structuredClone === "function") {
+    try {
+      return structuredClone(value);
+    } catch {
+      // Values `structuredClone` rejects (e.g. functions) may still serialize.
+    }
+  }
+  const json = JSON.stringify(value);
+  if (json === undefined) {
+    throw new TypeError("payload is not JSON-serializable");
+  }
+  return JSON.parse(json);
+}
+
+/**
+ * Serializes one captured payload to a bounded JSON string. Returns
+ * `undefined` when the value cannot be serialized or the redactor drops it or
+ * throws; capture must never break the tool call.
+ */
+function payloadAttribute(
+  value: unknown,
+  kind: "argument" | "response",
+  toolName: string | undefined,
+  options: PayloadOptions,
+): string | undefined {
+  let payload = value;
+  if (options.redact) {
+    try {
+      payload = options.redact(cloneForRedact(value), kind, toolName);
+    } catch {
+      return undefined;
+    }
+  }
+  if (payload === undefined) {
+    return undefined;
+  }
+  let json: string | undefined;
+  try {
+    json = JSON.stringify(payload);
+  } catch {
+    return undefined;
+  }
+  if (json === undefined) {
+    return undefined;
+  }
+  if (byteLength(json) <= options.maxBytes) {
+    return json;
+  }
+  return truncatePayload(json, options.maxBytes);
+}
+
+/** `params.arguments` of a `tools/call`, if the message carried the key. */
+function toolArgumentsOf(message: InboundMessage): {
+  present: boolean;
+  value: unknown;
+} {
+  const params = (
+    message.received as { params?: Record<string, unknown> | null }
+  ).params;
+  if (
+    typeof params !== "object" ||
+    params === null ||
+    !("arguments" in params)
+  ) {
+    return { present: false, value: undefined };
+  }
+  return { present: true, value: params.arguments };
+}
+
+/** The result or error an answer carried, if it carried either. */
+function toolResponseOf(answer: Answer): {
+  present: boolean;
+  value: unknown;
+} {
+  if (answer.error !== undefined) {
+    return { present: true, value: answer.error };
+  }
+  if ("result" in answer) {
+    return { present: true, value: answer.result };
+  }
+  return { present: false, value: undefined };
+}
+
 /**
  * The revision the message was served with: the one `initialize` negotiated,
  * or the one a 2026-07-28 envelope names.
@@ -255,13 +448,18 @@ function recordMessageSpan(
 }
 
 function writeMessageSpan(
-  { tracing, callerAttributes }: TracedServer,
+  traced: TracedServer,
   message: InboundMessage,
   answer?: Answer | "closed",
 ): void {
+  const { tracing, callerAttributes } = traced;
   const { outcome, errorType } = outcomeOf(message, answer);
 
   const target = targetOf(message, answer);
+  // The client's requested tool name, passed only to per-tool redaction and
+  // never recorded: `target` alone proves the server has the tool.
+  const requestedToolName =
+    typeof message.name === "string" ? message.name : undefined;
   const attributes: Attributes = {
     "mcp.method.name": message.method,
     ...callerAttributes,
@@ -327,6 +525,39 @@ function writeMessageSpan(
     if (responseSize !== undefined) {
       span.setAttribute(VERCEL_RPC_ATTRIBUTES.responseSize, responseSize);
     }
+    const payloadOptions = payloadOptionsOf(traced.capturePayloads);
+    if (
+      payloadOptions &&
+      message.method === "tools/call" &&
+      !message.ambiguous
+    ) {
+      const argument = toolArgumentsOf(message);
+      if (argument.present) {
+        const captured = payloadAttribute(
+          argument.value,
+          "argument",
+          requestedToolName,
+          payloadOptions,
+        );
+        if (captured !== undefined) {
+          span.setAttribute(PAYLOAD_ATTRIBUTES.argument, captured);
+        }
+      }
+      if (typeof answer === "object" && answer !== null) {
+        const response = toolResponseOf(answer);
+        if (response.present) {
+          const captured = payloadAttribute(
+            response.value,
+            "response",
+            requestedToolName,
+            payloadOptions,
+          );
+          if (captured !== undefined) {
+            span.setAttribute(PAYLOAD_ATTRIBUTES.response, captured);
+          }
+        }
+      }
+    }
   }
   span.end();
 }
@@ -361,6 +592,11 @@ export interface TracedServer {
   tracing: McpTracing;
   /** What the handler knows about the caller: route, client and auth outcome. */
   callerAttributes: Attributes;
+  /**
+   * Opt-in capture of `tools/call` arguments and results as JSON strings.
+   * Omitted or `false` records neither.
+   */
+  capturePayloads?: boolean | McpPayloadCaptureOptions;
 }
 
 /**

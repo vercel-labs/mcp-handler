@@ -43,6 +43,30 @@ export function toolFailureReporterFor(
   return telemetryRegistry().failureReporters.get(request);
 }
 
+/** Options for capturing `tools/call` arguments and results on MCP spans. */
+export interface McpPayloadCaptureOptions {
+  /**
+   * Maximum UTF-8 byte length of each captured JSON string. Payloads that
+   * serialize larger are replaced with a valid JSON truncation marker.
+   * @default 65536
+   */
+  maxBytes?: number;
+  /**
+   * Transforms or drops a payload before it is serialized. Called with an
+   * isolated copy of the raw argument or response value (`kind` says which)
+   * and the tool name the client requested, including on cancelled, disabled
+   * and errored calls; the name is never recorded as a span attribute.
+   * Mutating `value` cannot change what the MCP client receives. Return
+   * `undefined` to leave the attribute off. A throwing redactor leaves the
+   * attribute off and never affects the tool call.
+   */
+  redact?: (
+    value: unknown,
+    kind: "argument" | "response",
+    toolName?: string,
+  ) => unknown;
+}
+
 /** Options for the MCP spans `createMcpHandler` writes. */
 export interface McpTelemetryOptions {
   /**
@@ -52,6 +76,13 @@ export interface McpTelemetryOptions {
    * @default "mcp"
    */
   route?: string;
+  /**
+   * Records tool call arguments and results on `tools/call` spans as the
+   * OpenLLMetry `mcp.request.argument` and `mcp.response.value` JSON strings.
+   * Off by default: captured payloads can contain user data.
+   * @default false
+   */
+  capturePayloads?: boolean | McpPayloadCaptureOptions;
 }
 
 export const DEFAULT_TELEMETRY_ROUTE = "mcp";
@@ -82,6 +113,11 @@ function callerAttributes(ctx: McpRequestContext, route: string): Attributes {
   return attributes;
 }
 
+interface TelemetryInstrumentationOptions {
+  /** Payload capture for `tools/call` spans; omitted means no payloads. */
+  capturePayloads?: boolean | McpPayloadCaptureOptions;
+}
+
 /**
  * Writes one span per MCP message `server` handles, when the app registered
  * an OpenTelemetry tracer provider. Does nothing otherwise.
@@ -90,6 +126,7 @@ export function instrumentMcpServer(
   server: McpServer,
   ctx: McpRequestContext,
   route: string,
+  options: TelemetryInstrumentationOptions = {},
 ): void {
   try {
     const tracing = getMcpTracing();
@@ -100,6 +137,7 @@ export function instrumentMcpServer(
     const reportFailure = traceMcpMessages(server, {
       tracing,
       callerAttributes: caller,
+      capturePayloads: options.capturePayloads,
     });
     if (ctx.requestInfo) {
       telemetryRegistry().failureReporters.set(ctx.requestInfo, reportFailure);

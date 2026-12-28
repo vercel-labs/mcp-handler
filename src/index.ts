@@ -2,6 +2,7 @@
 export { default as createMcpHandler } from "./handler";
 export type {
   McpHandlerOptions,
+  McpPayloadCaptureOptions,
   McpTelemetryOptions,
   WebMcpOptions,
 } from "./handler";

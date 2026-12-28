@@ -17,10 +17,11 @@ import {
 import {
   DEFAULT_TELEMETRY_ROUTE,
   instrumentMcpServer,
+  type McpPayloadCaptureOptions,
   type McpTelemetryOptions,
 } from "../telemetry";
 
-export type { McpTelemetryOptions };
+export type { McpPayloadCaptureOptions, McpTelemetryOptions };
 
 export type WebMcpOptions = Omit<WebMcpScriptHandlerOptions, "endpoint">;
 
@@ -90,8 +91,10 @@ export function initializeMcpApiHandler(
   } = options;
 
   let telemetryRoute: string | undefined;
+  let telemetryCapturePayloads: McpTelemetryOptions["capturePayloads"];
   if (telemetry !== false) {
     telemetryRoute = telemetry?.route ?? DEFAULT_TELEMETRY_ROUTE;
+    telemetryCapturePayloads = telemetry?.capturePayloads;
   }
 
   // Validate WebMCP configuration when the handler is created rather than on
@@ -125,7 +128,9 @@ export function initializeMcpApiHandler(
     async (ctx) => {
       const server = new McpServer(serverInfo, mcpServerOptions);
       if (telemetryRoute !== undefined) {
-        instrumentMcpServer(server, ctx, telemetryRoute);
+        instrumentMcpServer(server, ctx, telemetryRoute, {
+          capturePayloads: telemetryCapturePayloads,
+        });
       }
       await initializeServer(server);
       return server;
