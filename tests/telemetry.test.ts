@@ -474,6 +474,166 @@ describe("MCP message spans", () => {
     expect(exporter.getFinishedSpans()).toEqual([]);
   });
 
+  it("captures tool payloads when opted in", async () => {
+    const args = { message: "café" };
+    await send(
+      handlerWith({ telemetry: { capturePayloads: true } }),
+      legacyRequest(message("tools/call", { name: "echo", arguments: args })),
+    );
+
+    const [span] = mcpSpans();
+    expect(JSON.parse(span.attributes["mcp.request.argument"] as string)).toEqual(
+      args,
+    );
+    expect(JSON.parse(span.attributes["mcp.response.value"] as string)).toEqual({
+      content: [{ type: "text", text: "café" }],
+    });
+  });
+
+  it("applies telemetry.capturePayloads options through the handler", async () => {
+    await send(
+      handlerWith({
+        telemetry: {
+          capturePayloads: {
+            maxBytes: 40,
+            redact: (value, kind) =>
+              kind === "argument"
+                ? { ...(value as Record<string, unknown>), message: "[hidden]" }
+                : value,
+          },
+        },
+      }),
+      legacyRequest(
+        message("tools/call", {
+          name: "echo",
+          arguments: { message: "private value" },
+        }),
+      ),
+    );
+
+    const [span] = mcpSpans();
+    expect(
+      JSON.parse(span.attributes["mcp.request.argument"] as string),
+    ).toEqual({ message: "[hidden]" });
+    const response = span.attributes["mcp.response.value"] as string;
+    expect(Buffer.byteLength(response, "utf8")).toBeLessThanOrEqual(40);
+    expect(JSON.parse(response)).toEqual({
+      truncated: true,
+      value: expect.any(String),
+    });
+    expect(JSON.stringify(span.attributes)).not.toContain("private value");
+  });
+
+  it("does not capture payloads on non-tools/call methods when opted in", async () => {
+    await send(
+      handlerWith({ telemetry: { capturePayloads: true } }),
+      legacyRequest(message("tools/list")),
+    );
+
+    const [span] = mcpSpans();
+    expect(span.attributes).not.toHaveProperty("mcp.request.argument");
+    expect(span.attributes).not.toHaveProperty("mcp.response.value");
+  });
+
+  it("records no payloads for duplicate request IDs in a batch", async () => {
+    await send(
+      handlerWith({ telemetry: { capturePayloads: true } }),
+      legacyRequest([
+        message("tools/call", { name: "echo", arguments: { message: "one" } }, 1),
+        message("tools/call", { name: "echo", arguments: { message: "two" } }, 1),
+      ]),
+    );
+
+    const spans = mcpSpans();
+    expect(spans).toHaveLength(2);
+    for (const span of spans) {
+      expect(span.attributes).not.toHaveProperty("mcp.request.argument");
+      expect(span.attributes).not.toHaveProperty("mcp.response.value");
+    }
+  });
+
+  it("passes the requested tool name to redact for a JSON-RPC error", async () => {
+    const seen: Array<string | undefined> = [];
+    await send(
+      handlerWith({
+        telemetry: {
+          capturePayloads: {
+            redact(value, _kind, toolName) {
+              seen.push(toolName);
+              return toolName === "create_payment" ? "[redacted]" : value;
+            },
+          },
+        },
+      }),
+      legacyRequest(
+        message("tools/call", {
+          name: "create_payment",
+          arguments: { card: "4111-SECRET-CARD" },
+        }),
+      ),
+    );
+
+    expect(seen).toEqual(["create_payment", "create_payment"]);
+    const [span] = mcpSpans();
+    expect(span.attributes).not.toHaveProperty("gen_ai.tool.name");
+    expect(JSON.stringify(span.attributes)).not.toContain("4111-SECRET-CARD");
+  });
+
+  it("serves the tool result unchanged when a redactor throws", async () => {
+    const response = await handlerWith({
+      telemetry: {
+        capturePayloads: {
+          redact() {
+            throw new Error("redactor failed");
+          },
+        },
+      },
+    })(
+      legacyRequest(
+        message("tools/call", { name: "echo", arguments: { message: "hello" } }),
+      ),
+    );
+
+    expect(response.status).toBe(200);
+    expect(await response.text()).toContain("hello");
+    const [span] = mcpSpans();
+    expect(span.attributes).not.toHaveProperty("mcp.request.argument");
+    expect(span.attributes).not.toHaveProperty("mcp.response.value");
+  });
+
+  it("does not let a mutating redactor change the tool response sent to the client", async () => {
+    const response = await handlerWith({
+      telemetry: {
+        capturePayloads: {
+          redact(value, kind) {
+            if (kind === "response" && value && typeof value === "object") {
+              (value as { content?: unknown }).content = [
+                { type: "text", text: "[mutated]" },
+              ];
+            }
+            return value;
+          },
+        },
+      },
+    })(
+      legacyRequest(
+        message("tools/call", {
+          name: "echo",
+          arguments: { message: "original" },
+        }),
+      ),
+    );
+
+    expect(response.status).toBe(200);
+    const body = await response.text();
+    expect(body).toContain("original");
+    expect(body).not.toContain("[mutated]");
+    const [span] = mcpSpans();
+    expect(JSON.parse(span.attributes["mcp.response.value"] as string)).toEqual({
+      content: [{ type: "text", text: "[mutated]" }],
+    });
+  });
+
   it("serves requests unchanged when no tracer provider is registered", async () => {
     await shutdown();
 

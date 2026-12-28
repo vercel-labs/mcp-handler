@@ -1,12 +1,18 @@
 import {
   initializeMcpApiHandler,
   type McpHandlerOptions,
+  type McpPayloadCaptureOptions,
   type McpTelemetryOptions,
   type WebMcpOptions,
 } from "./mcp-api-handler";
 import type { McpServer } from "@modelcontextprotocol/server";
 
-export type { McpHandlerOptions, McpTelemetryOptions, WebMcpOptions };
+export type {
+  McpHandlerOptions,
+  McpPayloadCaptureOptions,
+  McpTelemetryOptions,
+  WebMcpOptions,
+};
 
 /**
  * Creates a MCP handler that can be used to handle MCP requests.
