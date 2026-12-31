@@ -236,10 +236,8 @@ function protocolVersionOf(
 }
 
 /**
- * By default, write the span in one step once the outcome is known. A span held
- * open while the message is handled would be the first one recorded in an
- * unsampled trace, and `@vercel/otel` ends every other open span of a trace
- * when that one ends.
+ * Start on reply by default. In an unsampled trace, `@vercel/otel` ends
+ * other open spans when the first recorded span ends.
  *
  * `answer` is the JSON-RPC response, `'closed'` when the connection closed
  * before one was sent, and absent for a notification.
@@ -264,7 +262,7 @@ function startMessageSpan(
   { tracing, callerAttributes }: TracedServer,
   message: InboundMessage,
   name = message.method,
-  attributes: Attributes = {},
+  attributes?: Attributes,
 ): Span {
   return tracing.tracer.startSpan(
     name,
@@ -294,8 +292,11 @@ function writeMessageSpan(
   if (message.method === "tools/call") {
     attributes["gen_ai.operation.name"] = "execute_tool";
   }
+  let name = message.method;
   if (target) {
+    name = `${message.method} ${target}`;
     attributes[TARGET_ATTRIBUTES[message.method]] = target;
+    message.span?.updateName(name);
   }
   const requestId = message.id === undefined ? undefined : String(message.id);
   // IDs are unique per request anyway; the cap only keeps huge ones out.
@@ -317,26 +318,14 @@ function writeMessageSpan(
     attributes["rpc.response.status_code"] = String(errorCode);
   }
 
-  // Only the server's own failures are span errors. A request the server
-  // could not serve, invalid arguments and a client going away are the
-  // caller's: Vercel still reports them as `request_error`.
-  const isServerError = SERVER_FAILURES.has(outcome);
-
-  let name = message.method;
-  if (target) {
-    name = `${message.method} ${target}`;
-  }
-
   if (message.span) {
-    if (target) {
-      message.span.updateName(name);
-    }
     message.span.setAttributes(attributes);
   } else {
     message.span = startMessageSpan(context, message, name, attributes);
   }
   const span = message.span;
-  if (isServerError) {
+  // Invalid requests and cancellations are caller errors.
+  if (SERVER_FAILURES.has(outcome)) {
     span.setStatus({ code: SPAN_STATUS_ERROR });
   }
   // Serializing a large message costs time, so only for a span that is kept.
@@ -441,7 +430,6 @@ export function traceMcpMessages(
             unanswered.set(message.id, { messages: [message], next: 0 });
           }
           if (traced.startOnRequest) {
-            // The caller's tool or prompt name is untrusted until the reply.
             message.span = startMessageSpan(traced, message);
           }
         }

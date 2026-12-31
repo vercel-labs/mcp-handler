@@ -206,34 +206,23 @@ createMcpHandler(initialize, {
 - `telemetry.route`: a bounded label for this endpoint, to tell apart several
   MCP endpoints in one project. Don't derive it from the URL path.
 - `telemetry: false`: write no spans.
-- `telemetry.spanStart`: `"response"` (default) or `"request"`. Controls when
-  the tracer sees a new request span. Notifications are unchanged.
+- `telemetry.spanStart` controls when the tracer sees a request span. Both
+  modes measure from receipt to reply or cancellation. Notifications are unchanged.
 
-### Streaming responses and transaction-based tracing
+### Streaming responses
 
-By default, the handler creates a span when it has the answer and sets its
-start time to when the request arrived. Keep this default with `@vercel/otel`.
-It can end open spans when the HTTP request ends, before a streamed reply
-has a tool name or outcome.
+Keep the default `"response"` with `@vercel/otel`. It can close open spans
+when the HTTP request ends. Creating the span on reply preserves the tool
+name and outcome even if the route has already returned a stream.
 
-Some frameworks end their HTTP span as soon as a route returns a streaming
-response. A tracer that builds a transaction tree, such as Sentry with
-`traceLifecycle: "static"`, can then miss a child created after its parent
-ended. In that setup, start the span when the message arrives:
+Sentry's `traceLifecycle: "static"` can miss a child span created after its
+HTTP parent ends. To start the child when the request arrives, use
+`createMcpHandler(initialize, { telemetry: { spanStart: "request" } })`.
+The span starts with the method. The handler adds the verified tool or prompt
+name and outcome on reply. If Sentry has already sent the transaction, it
+may report the child separately. Sentry's [stream lifecycle](https://docs.sentry.io/platforms/javascript/guides/sveltekit/configuration/options/#tracelifecycle)
+sends spans independently and needs no change.
 
-```ts
-createMcpHandler(initialize, {
-  telemetry: { spanStart: "request" },
-});
-```
-
-The span keeps the HTTP parent. It starts with the method and gets its
-verified tool or prompt name and outcome on reply. This does not delay the
-response or keep the transaction open. If the tracer has already sent the
-transaction, it may report the span separately.
-
-Use only one source of MCP spans. Leave the MCP SDK's `openTelemetry` off
-when using the handler's spans. If Sentry also instruments your server,
-exclude its `McpServer` integration or set `telemetry: false` to use Sentry's
-spans instead. Sentry's [stream lifecycle](https://docs.sentry.io/platforms/javascript/guides/sveltekit/configuration/options/#tracelifecycle)
-can send spans independently and does not require this option.
+Use one source of MCP spans. To use the handler's spans, leave the SDK's
+`openTelemetry` off and exclude Sentry's `McpServer` integration if enabled.
+To use SDK or Sentry spans instead, set `telemetry: false`.
