@@ -90,8 +90,10 @@ export function initializeMcpApiHandler(
   } = options;
 
   let telemetryRoute: string | undefined;
+  let startOnRequest = false;
   if (telemetry !== false) {
     telemetryRoute = telemetry?.route ?? DEFAULT_TELEMETRY_ROUTE;
+    startOnRequest = telemetry?.spanStart === "request";
   }
 
   // Validate WebMCP configuration when the handler is created rather than on
@@ -125,7 +127,7 @@ export function initializeMcpApiHandler(
     async (ctx) => {
       const server = new McpServer(serverInfo, mcpServerOptions);
       if (telemetryRoute !== undefined) {
-        instrumentMcpServer(server, ctx, telemetryRoute);
+        instrumentMcpServer(server, ctx, telemetryRoute, startOnRequest);
       }
       await initializeServer(server);
       return server;

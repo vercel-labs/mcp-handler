@@ -14,6 +14,7 @@ import {
   SPAN_STATUS_ERROR,
   type Attributes,
   type McpTracing,
+  type Span,
   type SpanContext,
 } from "./otel-api";
 import { clientTraceFrom, clientTraceLinks } from "./trace-context";
@@ -50,6 +51,7 @@ type InboundMessage = {
   received: JSONRPCMessage;
   startTime: number;
   parentContext: unknown;
+  span?: Span;
 };
 
 /** A failed tool call's outcome, as the tool itself classified it. */
@@ -234,7 +236,7 @@ function protocolVersionOf(
 }
 
 /**
- * Writes the message's span in one step once its outcome is known. A span held
+ * By default, write the span in one step once the outcome is known. A span held
  * open while the message is handled would be the first one recorded in an
  * unsampled trace, and `@vercel/otel` ends every other open span of a trace
  * when that one ends.
@@ -248,25 +250,47 @@ function recordMessageSpan(
   answer?: Answer | "closed",
 ): void {
   try {
-    writeMessageSpan(context, message, answer);
+    try {
+      writeMessageSpan(context, message, answer);
+    } finally {
+      message.span?.end();
+    }
   } catch {
     // A span must never change the server's answer.
   }
 }
 
-function writeMessageSpan(
+function startMessageSpan(
   { tracing, callerAttributes }: TracedServer,
+  message: InboundMessage,
+  name = message.method,
+  attributes: Attributes = {},
+): Span {
+  return tracing.tracer.startSpan(
+    name,
+    {
+      kind: SPAN_KIND_SERVER,
+      startTime: message.startTime,
+      attributes: {
+        "mcp.method.name": message.method,
+        ...callerAttributes,
+        ...attributes,
+      },
+      links: clientTraceLinks(message.clientTrace),
+    },
+    message.parentContext,
+  );
+}
+
+function writeMessageSpan(
+  context: TracedServer,
   message: InboundMessage,
   answer?: Answer | "closed",
 ): void {
   const { outcome, errorType } = outcomeOf(message, answer);
 
   const target = targetOf(message, answer);
-  const attributes: Attributes = {
-    "mcp.method.name": message.method,
-    ...callerAttributes,
-    [VERCEL_RPC_ATTRIBUTES.outcome]: outcome,
-  };
+  const attributes: Attributes = { [VERCEL_RPC_ATTRIBUTES.outcome]: outcome };
   if (message.method === "tools/call") {
     attributes["gen_ai.operation.name"] = "execute_tool";
   }
@@ -303,16 +327,15 @@ function writeMessageSpan(
     name = `${message.method} ${target}`;
   }
 
-  const span = tracing.tracer.startSpan(
-    name,
-    {
-      kind: SPAN_KIND_SERVER,
-      startTime: message.startTime,
-      attributes,
-      links: clientTraceLinks(message.clientTrace),
-    },
-    message.parentContext,
-  );
+  if (message.span) {
+    if (target) {
+      message.span.updateName(name);
+    }
+    message.span.setAttributes(attributes);
+  } else {
+    message.span = startMessageSpan(context, message, name, attributes);
+  }
+  const span = message.span;
   if (isServerError) {
     span.setStatus({ code: SPAN_STATUS_ERROR });
   }
@@ -328,7 +351,6 @@ function writeMessageSpan(
       span.setAttribute(VERCEL_RPC_ATTRIBUTES.responseSize, responseSize);
     }
   }
-  span.end();
 }
 
 function readInboundMessage(
@@ -361,6 +383,7 @@ export interface TracedServer {
   tracing: McpTracing;
   /** What the handler knows about the caller: route, client and auth outcome. */
   callerAttributes: Attributes;
+  startOnRequest?: boolean;
 }
 
 /**
@@ -416,6 +439,10 @@ export function traceMcpMessages(
             pending.messages.push(message);
           } else {
             unanswered.set(message.id, { messages: [message], next: 0 });
+          }
+          if (traced.startOnRequest) {
+            // The caller's tool or prompt name is untrusted until the reply.
+            message.span = startMessageSpan(traced, message);
           }
         }
         return message;

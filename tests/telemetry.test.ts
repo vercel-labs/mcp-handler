@@ -38,10 +38,6 @@ function registerServer(server: McpServer) {
   );
 }
 
-function handlerWith(options?: McpHandlerOptions) {
-  return createMcpHandler(registerServer, options);
-}
-
 /** A 2025-era request: one JSON-RPC message, or a batch of them. */
 function legacyRequest(body: unknown, headers: Record<string, string> = {}) {
   return new Request("https://example.com/api/mcp", {
@@ -106,7 +102,17 @@ afterEach(async () => {
   await shutdown();
 });
 
-describe("MCP message spans", () => {
+describe.each([undefined, "request"] as const)("MCP message spans (%s)", (spanStart) => {
+  function handlerWith(options?: McpHandlerOptions) {
+    if (!spanStart || options?.telemetry === false) {
+      return createMcpHandler(registerServer, options);
+    }
+    return createMcpHandler(registerServer, {
+      ...options,
+      telemetry: { ...options?.telemetry, spanStart },
+    });
+  }
+
   it.each([
     [
       "tools/call",
@@ -174,7 +180,9 @@ describe("MCP message spans", () => {
     expect(span.attributes["vercel.rpc.response.size"]).toBeGreaterThan(0);
     // Requests the server could not serve are the caller's mistake, not a
     // server error, as the MCP semantic conventions describe.
-    const isServerError = attributes["vercel.rpc.outcome"] === "execution_failure";
+    const isServerError =
+      "vercel.rpc.outcome" in attributes &&
+      attributes["vercel.rpc.outcome"] === "execution_failure";
     const expectedStatus = isServerError
       ? SpanStatusCode.ERROR
       : SpanStatusCode.UNSET;
@@ -407,6 +415,52 @@ describe("MCP message spans", () => {
     });
   });
 
+  it("starts one span for a deferred tool and names the tool only on reply", async () => {
+    const start = vi.spyOn(trace.getTracer("mcp-handler"), "startSpan");
+    let finish!: () => void;
+    const pending = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    const handler = createMcpHandler(
+      (server) => {
+        server.registerTool("deferred", {}, async () => {
+          await pending;
+          return { content: [] };
+        });
+      },
+      { telemetry: { spanStart } },
+    );
+
+    // A framework may end the request as soon as it has the SSE response.
+    const request = trace.getTracer("test").startSpan("POST /api/mcp");
+    const call = message("tools/call", { name: "deferred", arguments: {} });
+    const response = await context.with(trace.setSpan(context.active(), request), () =>
+      handler(legacyRequest(call)),
+    );
+    const atReturn = start.mock.calls[0];
+    const open = start.mock.results[0]?.value?.isRecording();
+    request.end();
+    finish();
+    await response.text();
+
+    expect(atReturn?.[0]).toBe(spanStart ? "tools/call" : undefined);
+    if (atReturn) {
+      expect(open).toBe(true);
+      expect(atReturn[1]?.attributes).not.toHaveProperty("gen_ai.tool.name");
+    }
+    expect(start).toHaveBeenCalledTimes(1);
+    start.mockRestore();
+    const spans = mcpSpans();
+    expect(spans).toHaveLength(1);
+    expect(spans[0].name).toBe("tools/call deferred");
+    expect(spans[0].parentSpanContext?.spanId).toBe(request.spanContext().spanId);
+    expect(spans[0].attributes).toMatchObject({
+      "gen_ai.tool.name": "deferred",
+      "vercel.rpc.outcome": "success",
+      "vercel.rpc.response.size": expect.any(Number),
+    });
+  });
+
   it("is a child of the active request span", async () => {
     const request = trace.getTracer("test").startSpan("POST /api/mcp");
     await context.with(trace.setSpan(context.active(), request), () =>
@@ -493,7 +547,7 @@ describe("MCP message spans with the SDK client", () => {
   let client: Client;
 
   beforeEach(async () => {
-    server = createServer(nodeToWebHandler(handlerWith()));
+    server = createServer(nodeToWebHandler(createMcpHandler(registerServer)));
     await new Promise<void>((resolve) => server.listen(0, resolve));
     const port = (server.address() as AddressInfo).port;
     client = new Client({ name: "spans-test", version: "1.0.0" });

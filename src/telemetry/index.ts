@@ -52,6 +52,13 @@ export interface McpTelemetryOptions {
    * @default "mcp"
    */
   route?: string;
+  /**
+   * Start request spans on receipt for tracers that attach children only
+   * while the HTTP request is open. Keep the default with `@vercel/otel`.
+   * Both modes measure from receipt to reply or cancellation.
+   * @default "response"
+   */
+  spanStart?: "request" | "response";
 }
 
 export const DEFAULT_TELEMETRY_ROUTE = "mcp";
@@ -90,6 +97,7 @@ export function instrumentMcpServer(
   server: McpServer,
   ctx: McpRequestContext,
   route: string,
+  startOnRequest: boolean,
 ): void {
   try {
     const tracing = getMcpTracing();
@@ -100,6 +108,7 @@ export function instrumentMcpServer(
     const reportFailure = traceMcpMessages(server, {
       tracing,
       callerAttributes: caller,
+      startOnRequest,
     });
     if (ctx.requestInfo) {
       telemetryRegistry().failureReporters.set(ctx.requestInfo, reportFailure);

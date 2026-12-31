@@ -214,6 +214,8 @@ describe("message sizes", () => {
     } as unknown as McpServer;
     const unsampled = {
       isRecording: () => false,
+      updateName: () => {},
+      setAttributes: () => {},
       setAttribute: () => {
         throw new Error("an unrecorded span takes no size");
       },
