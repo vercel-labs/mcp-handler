@@ -14,11 +14,7 @@ import {
   createWebMcpScriptHandler,
   type WebMcpScriptHandlerOptions,
 } from "../webmcp/script-handler";
-import {
-  DEFAULT_TELEMETRY_ROUTE,
-  instrumentMcpServer,
-  type McpTelemetryOptions,
-} from "../telemetry";
+import { instrumentMcpServer, type McpTelemetryOptions } from "../telemetry";
 
 export type { McpTelemetryOptions };
 
@@ -89,10 +85,10 @@ export function initializeMcpApiHandler(
     ...mcpServerOptions
   } = options;
 
-  let telemetryRoute: string | undefined;
-  if (telemetry !== false) {
-    telemetryRoute = telemetry?.route ?? DEFAULT_TELEMETRY_ROUTE;
-  }
+  const spanOptions =
+    telemetry === false
+      ? undefined
+      : { route: telemetry?.route, spanStart: telemetry?.spanStart };
 
   // Validate WebMCP configuration when the handler is created rather than on
   // the first request. The real endpoint is inferred from the script request.
@@ -124,8 +120,8 @@ export function initializeMcpApiHandler(
   const sdkHandler = createSdkMcpHandler(
     async (ctx) => {
       const server = new McpServer(serverInfo, mcpServerOptions);
-      if (telemetryRoute !== undefined) {
-        instrumentMcpServer(server, ctx, telemetryRoute);
+      if (spanOptions) {
+        instrumentMcpServer(server, ctx, spanOptions);
       }
       await initializeServer(server);
       return server;

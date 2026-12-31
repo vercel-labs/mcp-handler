@@ -6,10 +6,10 @@ import {
 } from "@modelcontextprotocol/client";
 import type { McpServer } from "@modelcontextprotocol/server";
 import { context, SpanKind, SpanStatusCode, trace } from "@opentelemetry/api";
-import type { InMemorySpanExporter } from "@opentelemetry/sdk-trace-base";
+import type { InMemorySpanExporter, Span } from "@opentelemetry/sdk-trace-base";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
-import { createMcpHandler, type McpHandlerOptions } from "../src/index";
+import { createMcpHandler } from "../src/index";
 import { withMcpAuth } from "../src/auth/auth-wrapper";
 import { nodeToWebHandler } from "./helpers";
 import { registerTestTracing } from "./tracing";
@@ -36,10 +36,6 @@ function registerServer(server: McpServer) {
       ],
     }),
   );
-}
-
-function handlerWith(options?: McpHandlerOptions) {
-  return createMcpHandler(registerServer, options);
 }
 
 /** A 2025-era request: one JSON-RPC message, or a batch of them. */
@@ -71,6 +67,7 @@ async function send(
   return response;
 }
 
+const starts: Pick<Span, "name" | "attributes">[] = [];
 let exporter: InMemorySpanExporter;
 let shutdown: () => Promise<void>;
 
@@ -99,14 +96,38 @@ const invalidParams = {
 };
 
 beforeEach(() => {
-  ({ exporter, shutdown } = registerTestTracing());
+  starts.length = 0;
+  ({ exporter, shutdown } = registerTestTracing({
+    onStart(span) {
+      if (span.kind === SpanKind.SERVER) {
+        starts.push({ name: span.name, attributes: { ...span.attributes } });
+      }
+    },
+    onEnd() {},
+    async forceFlush() {},
+    async shutdown() {},
+  }));
 });
 
 afterEach(async () => {
   await shutdown();
 });
 
-describe("MCP message spans", () => {
+it("writes no span when telemetry is off", async () => {
+  await send(
+    createMcpHandler(registerServer, { telemetry: false }),
+    legacyRequest(message("tools/list")),
+  );
+
+  expect(starts).toEqual([]);
+  expect(exporter.getFinishedSpans()).toEqual([]);
+});
+
+describe.each([undefined, "request"] as const)("MCP message spans (%s)", (spanStart) => {
+  function handlerWith(route?: string) {
+    return createMcpHandler(registerServer, { telemetry: { route, spanStart } });
+  }
+
   it.each([
     [
       "tools/call",
@@ -174,11 +195,14 @@ describe("MCP message spans", () => {
     expect(span.attributes["vercel.rpc.response.size"]).toBeGreaterThan(0);
     // Requests the server could not serve are the caller's mistake, not a
     // server error, as the MCP semantic conventions describe.
-    const isServerError = attributes["vercel.rpc.outcome"] === "execution_failure";
+    const isServerError =
+      "vercel.rpc.outcome" in attributes &&
+      attributes["vercel.rpc.outcome"] === "execution_failure";
     const expectedStatus = isServerError
       ? SpanStatusCode.ERROR
       : SpanStatusCode.UNSET;
     expect(span.status.code).toBe(expectedStatus);
+    expect(JSON.stringify(starts)).not.toContain("private");
     expect(JSON.stringify(span.attributes)).not.toContain("private");
   });
 
@@ -215,6 +239,7 @@ describe("MCP message spans", () => {
     await response.body?.cancel().catch(() => undefined);
     await vi.waitFor(() => expect(mcpSpans()).toHaveLength(1), { timeout: 500 });
 
+    expect(starts.map((span) => span.name)).toEqual(["tools/call"]);
     const [span] = mcpSpans();
     expect(span.attributes).toMatchObject({
       "vercel.rpc.outcome": "request_error",
@@ -239,6 +264,7 @@ describe("MCP message spans", () => {
     await response.body?.cancel().catch(() => undefined);
     await vi.waitFor(() => expect(mcpSpans()).toHaveLength(1), { timeout: 500 });
 
+    expect(starts.map((span) => span.name)).toEqual(["tools/call"]);
     const [span] = mcpSpans();
     expect(span.attributes).toMatchObject({
       "vercel.rpc.outcome": "request_error",
@@ -293,7 +319,7 @@ describe("MCP message spans", () => {
       "tools/call",
       "tools/call",
     ]);
-    for (const span of spans) {
+    for (const span of [...starts, ...spans]) {
       expect(span.attributes).not.toHaveProperty("gen_ai.tool.name");
     }
     expect(JSON.stringify(spans.map((span) => span.attributes))).not.toContain(
@@ -407,6 +433,68 @@ describe("MCP message spans", () => {
     });
   });
 
+  it.each([
+    ["2025-06-18", "text/event-stream"],
+    ["2026-07-28", "application/json"],
+  ])("traces a deferred %s tool call once (%s)", async (version, type) => {
+    const json = type === "application/json";
+    const call = new Request("https://example.com/api/mcp", {
+      method: "POST",
+      headers: {
+        accept: "application/json, text/event-stream",
+        "content-type": "application/json",
+        "mcp-protocol-version": version,
+        ...(json ? { "mcp-method": "tools/call", "mcp-name": "slow" } : {}),
+      },
+      body: JSON.stringify(
+        message("tools/call", {
+          name: "slow",
+          arguments: {},
+          _meta: json
+            ? {
+                "io.modelcontextprotocol/protocolVersion": version,
+                "io.modelcontextprotocol/clientInfo": { name: "test", version: "1" },
+                "io.modelcontextprotocol/clientCapabilities": {},
+              }
+            : undefined,
+        }),
+      ),
+    });
+
+    // Frameworks can end the HTTP span before the stream has a reply.
+    const request = trace.getTracer("test").startSpan("POST /api/mcp");
+    const response = await context.with(trace.setSpan(context.active(), request), () =>
+      handlerWith()(call),
+    );
+    request.end();
+    const atReturn = { started: starts.length, ended: mcpSpans().length };
+    expect(response.status).toBe(200);
+    expect(response.headers.get("content-type")).toContain(type);
+    expect(await response.text()).toContain("done");
+    expect(atReturn).toEqual({
+      started: json || spanStart === "request" ? 1 : 0,
+      ended: json ? 1 : 0,
+    });
+
+    expect(starts).toHaveLength(1);
+    if (spanStart === "request") {
+      expect(starts[0].name).toBe("tools/call");
+      expect(starts[0].attributes).not.toHaveProperty("gen_ai.tool.name");
+    } else {
+      expect(starts[0].name).toBe("tools/call slow");
+      expect(starts[0].attributes["vercel.rpc.outcome"]).toBe("success");
+    }
+    const spans = mcpSpans();
+    expect(spans).toHaveLength(1);
+    expect(spans[0].name).toBe("tools/call slow");
+    expect(spans[0].parentSpanContext?.spanId).toBe(request.spanContext().spanId);
+    expect(spans[0].attributes).toMatchObject({
+      "gen_ai.tool.name": "slow",
+      "vercel.rpc.outcome": "success",
+      "vercel.rpc.response.size": expect.any(Number),
+    });
+  });
+
   it("is a child of the active request span", async () => {
     const request = trace.getTracer("test").startSpan("POST /api/mcp");
     await context.with(trace.setSpan(context.active(), request), () =>
@@ -425,7 +513,7 @@ describe("MCP message spans", () => {
 
   it("records the route option and an authorized caller", async () => {
     const handler = withMcpAuth(
-      handlerWith({ telemetry: { route: "admin" } }),
+      handlerWith("admin"),
       (_req, token) =>
         token === "good"
           ? {
@@ -465,15 +553,6 @@ describe("MCP message spans", () => {
     expect(exporter.getFinishedSpans()).toEqual([]);
   });
 
-  it("writes no span when telemetry is off", async () => {
-    await send(
-      handlerWith({ telemetry: false }),
-      legacyRequest(message("tools/list")),
-    );
-
-    expect(exporter.getFinishedSpans()).toEqual([]);
-  });
-
   it("serves requests unchanged when no tracer provider is registered", async () => {
     await shutdown();
 
@@ -493,7 +572,7 @@ describe("MCP message spans with the SDK client", () => {
   let client: Client;
 
   beforeEach(async () => {
-    server = createServer(nodeToWebHandler(handlerWith()));
+    server = createServer(nodeToWebHandler(createMcpHandler(registerServer)));
     await new Promise<void>((resolve) => server.listen(0, resolve));
     const port = (server.address() as AddressInfo).port;
     client = new Client({ name: "spans-test", version: "1.0.0" });

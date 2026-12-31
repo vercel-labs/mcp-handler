@@ -206,3 +206,23 @@ createMcpHandler(initialize, {
 - `telemetry.route`: a bounded label for this endpoint, to tell apart several
   MCP endpoints in one project. Don't derive it from the URL path.
 - `telemetry: false`: write no spans.
+- `telemetry.spanStart` controls when the tracer sees a request span. Both
+  modes measure from receipt to reply or cancellation. Notifications are unchanged.
+
+### Streaming responses
+
+Keep the default `"response"` with `@vercel/otel`. It can close open spans
+when the HTTP request ends. Creating the span on reply preserves the tool
+name and outcome even if the route has already returned a stream.
+
+Sentry's `traceLifecycle: "static"` can miss a child span created after its
+HTTP parent ends. To start the child when the request arrives, use
+`createMcpHandler(initialize, { telemetry: { spanStart: "request" } })`.
+The span starts with the method. The handler adds the verified tool or prompt
+name and outcome on reply. If Sentry has already sent the transaction, it
+may report the child separately. Sentry's [stream lifecycle](https://docs.sentry.io/platforms/javascript/guides/sveltekit/configuration/options/#tracelifecycle)
+sends spans independently and needs no change.
+
+Use one source of MCP spans. To use the handler's spans, leave the SDK's
+`openTelemetry` off and exclude Sentry's `McpServer` integration if enabled.
+To use SDK or Sentry spans instead, set `telemetry: false`.

@@ -27,6 +27,8 @@ export type Attributes = Record<string, string | number | boolean>;
 export interface Span {
   /** `false` for the span of a trace that is not sampled. */
   isRecording(): boolean;
+  updateName(name: string): unknown;
+  setAttributes(attributes: Attributes): unknown;
   setAttribute(key: string, value: string | number | boolean): unknown;
   setStatus(status: { code: number }): unknown;
   end(): void;

@@ -14,6 +14,7 @@ import {
   SPAN_STATUS_ERROR,
   type Attributes,
   type McpTracing,
+  type Span,
   type SpanContext,
 } from "./otel-api";
 import { clientTraceFrom, clientTraceLinks } from "./trace-context";
@@ -50,6 +51,7 @@ type InboundMessage = {
   received: JSONRPCMessage;
   startTime: number;
   parentContext: unknown;
+  span?: Span;
 };
 
 /** A failed tool call's outcome, as the tool itself classified it. */
@@ -234,10 +236,8 @@ function protocolVersionOf(
 }
 
 /**
- * Writes the message's span in one step once its outcome is known. A span held
- * open while the message is handled would be the first one recorded in an
- * unsampled trace, and `@vercel/otel` ends every other open span of a trace
- * when that one ends.
+ * Start on reply by default. In an unsampled trace, `@vercel/otel` ends
+ * other open spans when the first recorded span ends.
  *
  * `answer` is the JSON-RPC response, `'closed'` when the connection closed
  * before one was sent, and absent for a notification.
@@ -248,30 +248,55 @@ function recordMessageSpan(
   answer?: Answer | "closed",
 ): void {
   try {
-    writeMessageSpan(context, message, answer);
+    try {
+      writeMessageSpan(context, message, answer);
+    } finally {
+      message.span?.end();
+    }
   } catch {
     // A span must never change the server's answer.
   }
 }
 
-function writeMessageSpan(
+function startMessageSpan(
   { tracing, callerAttributes }: TracedServer,
+  message: InboundMessage,
+  name = message.method,
+  attributes?: Attributes,
+): Span {
+  return tracing.tracer.startSpan(
+    name,
+    {
+      kind: SPAN_KIND_SERVER,
+      startTime: message.startTime,
+      attributes: {
+        "mcp.method.name": message.method,
+        ...callerAttributes,
+        ...attributes,
+      },
+      links: clientTraceLinks(message.clientTrace),
+    },
+    message.parentContext,
+  );
+}
+
+function writeMessageSpan(
+  context: TracedServer,
   message: InboundMessage,
   answer?: Answer | "closed",
 ): void {
   const { outcome, errorType } = outcomeOf(message, answer);
 
   const target = targetOf(message, answer);
-  const attributes: Attributes = {
-    "mcp.method.name": message.method,
-    ...callerAttributes,
-    [VERCEL_RPC_ATTRIBUTES.outcome]: outcome,
-  };
+  const attributes: Attributes = { [VERCEL_RPC_ATTRIBUTES.outcome]: outcome };
   if (message.method === "tools/call") {
     attributes["gen_ai.operation.name"] = "execute_tool";
   }
+  let name = message.method;
   if (target) {
+    name = `${message.method} ${target}`;
     attributes[TARGET_ATTRIBUTES[message.method]] = target;
+    message.span?.updateName(name);
   }
   const requestId = message.id === undefined ? undefined : String(message.id);
   // IDs are unique per request anyway; the cap only keeps huge ones out.
@@ -293,27 +318,14 @@ function writeMessageSpan(
     attributes["rpc.response.status_code"] = String(errorCode);
   }
 
-  // Only the server's own failures are span errors. A request the server
-  // could not serve, invalid arguments and a client going away are the
-  // caller's: Vercel still reports them as `request_error`.
-  const isServerError = SERVER_FAILURES.has(outcome);
-
-  let name = message.method;
-  if (target) {
-    name = `${message.method} ${target}`;
+  if (message.span) {
+    message.span.setAttributes(attributes);
+  } else {
+    message.span = startMessageSpan(context, message, name, attributes);
   }
-
-  const span = tracing.tracer.startSpan(
-    name,
-    {
-      kind: SPAN_KIND_SERVER,
-      startTime: message.startTime,
-      attributes,
-      links: clientTraceLinks(message.clientTrace),
-    },
-    message.parentContext,
-  );
-  if (isServerError) {
+  const span = message.span;
+  // Invalid requests and cancellations are caller errors.
+  if (SERVER_FAILURES.has(outcome)) {
     span.setStatus({ code: SPAN_STATUS_ERROR });
   }
   // Serializing a large message costs time, so only for a span that is kept.
@@ -328,7 +340,6 @@ function writeMessageSpan(
       span.setAttribute(VERCEL_RPC_ATTRIBUTES.responseSize, responseSize);
     }
   }
-  span.end();
 }
 
 function readInboundMessage(
@@ -361,6 +372,7 @@ export interface TracedServer {
   tracing: McpTracing;
   /** What the handler knows about the caller: route, client and auth outcome. */
   callerAttributes: Attributes;
+  startOnRequest?: boolean;
 }
 
 /**
@@ -416,6 +428,9 @@ export function traceMcpMessages(
             pending.messages.push(message);
           } else {
             unanswered.set(message.id, { messages: [message], next: 0 });
+          }
+          if (traced.startOnRequest) {
+            message.span = startMessageSpan(traced, message);
           }
         }
         return message;
